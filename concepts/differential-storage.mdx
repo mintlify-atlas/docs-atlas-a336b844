@@ -1,0 +1,232 @@
+---
+title: "Differential storage in OpenDuck"
+description: "How OpenDuck persists DuckDB data as append-only immutable layers tracked by PostgreSQL, with snapshot isolation and sealed layer tiering to object storage."
+---
+
+Differential storage is the foundation that makes OpenDuck safe for concurrent use. Rather than writing directly to a `.duckdb` file (which DuckDB's native file format serializes through a single writer), OpenDuck intercepts every page-level write and records it as an extent in an append-only **layer**. Readers resolve data by walking the layer stack from newest to oldest, so any number of clients can query a consistent snapshot of the database at the same time — even while a write is in progress.
+
+## How layers work
+
+Every OpenDuck database has exactly one **active layer** at any time, plus zero or more **sealed layers**. Writes always go to the active layer; reads consult the active layer first, then walk sealed layers in reverse-chronological order. The first extent that covers the requested logical offset wins.
+
+```
+logical address space
+       ┌────────────────────────┐
+ reads │  active layer (mutable)│  ← writes land here
+       ├────────────────────────┤
+       │  sealed layer N        │  ← immutable
+       ├────────────────────────┤
+       │  sealed layer N-1      │
+       │  ...                   │
+       └────────────────────────┘
+```
+
+This layout is modelled by the `StorageBackend` trait in `diff-core`:
+
+```rust
+/// Storage presented as a single logical random-access file.
+pub trait StorageBackend: Send + Sync {
+    fn read(&self, logical: LogicalRange, ctx: ReadContext) -> Result<Bytes, DiffCoreError>;
+    fn write(&self, logical_offset: u64, data: &[u8]) -> Result<(), DiffCoreError>;
+    fn flush(&self) -> Result<(), DiffCoreError>;
+    fn fsync(&self) -> Result<(), DiffCoreError>;
+    /// Seal the active layer into a new snapshot; returns the new snapshot id.
+    fn seal(&self) -> Result<SnapshotId, DiffCoreError>;
+    /// Shrink or grow the logical file (default no-op).
+    fn truncate(&self, _size: u64) -> Result<(), DiffCoreError> { Ok(()) }
+}
+```
+
+DuckDB sees a normal random-access file through the `StorageBackend` abstraction. The backend is responsible for tracking which physical bytes live in which layer.
+
+## Core types
+
+The `diff-core` crate defines the identifiers and address types used throughout the storage pipeline:
+
+```rust
+pub struct DatabaseId(pub Uuid);
+pub struct SnapshotId(pub Uuid);
+pub struct LayerId(pub Uuid);
+
+pub struct LogicalRange {
+    pub offset: u64,
+    pub len: u64,
+}
+
+pub struct PhysicalLoc {
+    pub layer_index: u32,
+    pub offset: u64,
+    pub len: u64,
+}
+
+pub struct ReadContext {
+    /// None = read the mutable tip (all sealed layers + active).
+    pub snapshot_id: Option<SnapshotId>,
+}
+```
+
+Pass a `SnapshotId` in `ReadContext` to pin a read to a specific point in time. Pass `None` to always read the latest data, including any unflushed active-layer writes.
+
+## Error model
+
+`DiffCoreError` captures every failure mode the storage layer can produce:
+
+```rust
+pub enum DiffCoreError {
+    SnapshotNotFound,                // snapshot_id is not in the database
+    Eof,                             // read extends past logical EOF
+    Busy,                            // reentrant lock or write-during-seal
+    Io(#[from] std::io::Error),
+    Storage(String),
+}
+```
+
+`Busy` is returned when `seal()` is called while the write lock is already held — the caller must ensure single-writer discipline before sealing.
+
+## PostgreSQL metadata backend
+
+Production deployments use `PgStorageBackend`, which stores layer and extent metadata in Postgres and writes raw page bytes to local segment files (with optional tiering to object storage).
+
+<CardGroup cols={2}>
+  <Card title="openduck_db" icon="database">
+    One row per logical database. Tracks the `current_tip_snapshot_id` — the latest sealed snapshot.
+  </Card>
+  <Card title="openduck_layer" icon="layer-group">
+    One row per layer with `status` (`active` or `sealed`), `storage_uri`, `byte_len`, `ref_count`, and `seq`.
+  </Card>
+  <Card title="openduck_snapshot" icon="camera">
+    One row per snapshot. Forms a linked list via `parent_snapshot_id`. Snapshot `k` is the result of `seal()` call `k`.
+  </Card>
+  <Card title="openduck_snapshot_layer" icon="list">
+    Join table: maps each snapshot to the ordered set of layers it covers, via `ordinal`.
+  </Card>
+</CardGroup>
+
+The `openduck_extent` table is the heart of the system. Each row records one logical write:
+
+```sql
+-- Extent lookup for a read at a given offset
+SELECT phys_start, logical_start, length
+FROM   openduck_extent
+WHERE  layer_id = $1
+  AND  superseded_by IS NULL
+  AND  logical_start <= $2
+  AND  logical_start + length > $2
+ORDER  BY created_at DESC
+LIMIT  1;
+```
+
+`superseded_by` is set by the GC compaction pass when a newer extent fully covers an older one (see [Garbage collection](#garbage-collection) below).
+
+### Connecting read-write vs read-only
+
+`PgStorageBackend` offers two constructors:
+
+```rust
+// Read-write: opens or creates the active layer segment file
+PgStorageBackend::connect_rw(database_url, database_name, data_dir)
+
+// Read-only: pins to an existing snapshot
+PgStorageBackend::connect_ro(database_url, database_name, data_dir, snapshot_id)
+```
+
+A read-only mount refuses writes and always resolves reads against the pinned `snapshot_id`.
+
+## Sealing a layer
+
+Calling `seal()` atomically:
+
+<Steps>
+  <Step title="Closes the active layer">
+    The active `AppendSegment` file is flushed and its row in `openduck_layer` is updated to `status = 'sealed'`.
+  </Step>
+  <Step title="Creates a new snapshot">
+    A new row is inserted into `openduck_snapshot` with the just-sealed layer and all layers from the parent snapshot, preserving the full history chain.
+  </Step>
+  <Step title="Opens a fresh active layer">
+    A new `openduck_layer` row with `status = 'active'` is created, and a new empty segment file is opened for subsequent writes.
+  </Step>
+  <Step title="Advances the database tip">
+    `openduck_db.current_tip_snapshot_id` is updated to point at the new snapshot. All future tip reads see the sealed data.
+  </Step>
+  <Step title="Optionally tiers to object storage">
+    If a `BlobStore` is configured (`set_blob_store`), the sealed segment is uploaded to S3 or MinIO via the `object_store` crate, and `storage_uri` in `openduck_layer` is updated to the remote key.
+  </Step>
+</Steps>
+
+The entire seal operation runs inside a single Postgres transaction, so a crash mid-seal leaves the database at its previous tip with the active layer unchanged.
+
+## Object store tiering
+
+```rust
+/// Optional object store for uploading sealed layers after seal (tiering).
+pub type BlobStore = Arc<dyn object_store::ObjectStore>;
+```
+
+After each successful `seal()`, if `blob_store` is set, the newly sealed segment file is read from disk and uploaded using `diff_blob::put_layer_bytes`. The `storage_uri` column in `openduck_layer` is then updated from the local relative path to the remote URI (e.g. `s3://bucket/db-id/layer-id.layer`). Subsequent reads resolve the path transparently — local paths are joined against `data_dir`, remote URIs are fetched from the object store.
+
+## Snapshot isolation
+
+Concurrent readers hold a `ReadContext { snapshot_id: Some(id) }` that pins them to a specific point in the layer stack. The writer advancing the tip snapshot does not affect readers already in flight. There is no locking between readers and the tip-advance step — readers query the `openduck_snapshot_layer` join table, which is immutable for any given `snapshot_id` once the snapshot row is created.
+
+<Note>
+  OpenDuck enforces **single-writer** discipline at the Postgres layer using a write lease. Multiple concurrent readers are always allowed regardless of whether a writer is active.
+</Note>
+
+## Reference implementation: `InMemoryBackend`
+
+`diff-core` ships a pure-Rust in-memory backend used in tests and local development:
+
+```rust
+pub struct InMemoryBackend {
+    inner: RwLock<Inner>,
+}
+
+struct Inner {
+    sealed: Vec<Vec<u8>>,  // one Vec<u8> per sealed layer
+    active: Vec<u8>,       // the mutable write buffer
+    extents: Vec<Extent>,  // logical→physical mapping
+    snapshots: Vec<Uuid>,  // monotonic seal history
+}
+```
+
+The `seal()` implementation on `InMemoryBackend` moves `active` into `sealed`, repoints all active-layer extents to the new sealed index, and appends a new `Uuid` to `snapshots`. Reading with a `snapshot_id` restricts the visible extents to those whose `layer_index` is at or below the corresponding position in `snapshots`.
+
+## Garbage collection
+
+The `diff-metadata::gc` module provides three async helpers that run as a periodic background task:
+
+```rust
+/// Supersede extents fully covered by a later layer's write.
+pub async fn compact_extents(pool: &PgPool, db_id: Uuid) -> Result<u64, MetadataError>;
+
+/// Return sealed layers with ref_count = 0 (deletion candidates).
+pub async fn gc_candidates(pool: &PgPool, db_id: Uuid) -> Result<Vec<GcLayerRow>, MetadataError>;
+
+/// Delete a zero-ref layer row and all its extent metadata.
+pub async fn delete_layer(pool: &PgPool, layer_id: Uuid) -> Result<(), MetadataError>;
+```
+
+`compact_extents` uses a single SQL `UPDATE` to mark superseded extents:
+
+```sql
+UPDATE openduck_extent e
+SET    superseded_by = newer.id
+FROM   openduck_extent newer
+JOIN   openduck_layer nl ON nl.id = newer.layer_id
+JOIN   openduck_layer ol ON ol.id = e.layer_id
+WHERE  e.db_id = $1
+  AND  newer.db_id = $1
+  AND  e.superseded_by IS NULL
+  AND  newer.superseded_by IS NULL
+  AND  newer.id <> e.id
+  AND  nl.seq > ol.seq
+  AND  newer.logical_start <= e.logical_start
+  AND  newer.logical_start + newer.length >= e.logical_start + e.length;
+```
+
+After compaction, any layer whose `ref_count` has dropped to zero can be safely deleted along with its extent rows and segment file.
+
+<Tip>
+  Run GC during low-traffic periods. Compaction is non-destructive — it only sets `superseded_by` — so it is safe to run concurrently with reads and writes.
+</Tip>

@@ -1,0 +1,132 @@
+---
+title: "Building OpenDuck from source"
+description: "Compile the Rust gateway and worker binaries and the C++ DuckDB extension from source — required until the extension reaches the DuckDB extension repository."
+---
+
+OpenDuck has two build artifacts: a Rust workspace that produces the `openduck` CLI (gateway, worker, and management commands), and a C++ DuckDB extension that clients load to get the `openduck:` and `od:` attach schemes. Both must be built from source because the extension is not yet published to the DuckDB extension repository.
+
+## Prerequisites
+
+<CardGroup cols={2}>
+  <Card title="Rust toolchain" icon="gear">
+    Install from [rustup.rs](https://rustup.rs). The workspace uses the 2021 edition and Rust 1.82+.
+  </Card>
+  <Card title="C++17 compiler" icon="code">
+    GCC or Clang on Linux; Xcode Command Line Tools on macOS.
+  </Card>
+  <Card title="CMake 3.5+" icon="hammer">
+    Required by the DuckDB extension build system.
+  </Card>
+  <Card title="vcpkg" icon="package">
+    Provides gRPC, protobuf, and Arrow for the C++ extension.
+  </Card>
+</CardGroup>
+
+On Debian/Ubuntu the Docker builder also needs `protobuf-compiler` and `libfuse3-dev` for the FUSE binary:
+
+```bash
+apt-get install -y cmake protobuf-compiler libfuse3-dev pkg-config
+```
+
+## Building the Rust workspace
+
+From the repository root, build all crates in release mode:
+
+```bash
+cargo build --workspace
+```
+
+For a faster debug build during development, omit `--release`. The `openduck` binary is at `target/debug/openduck` (or `target/release/openduck` with `--release`).
+
+The workspace members are:
+
+| Crate | Purpose |
+|---|---|
+| `openduck-cli` | Unified `openduck` CLI entry point |
+| `exec-gateway` | Auth, routing, and plan splitting |
+| `exec-worker` | Embedded DuckDB, Arrow IPC streaming |
+| `exec-proto` | Protobuf/tonic codegen |
+| `diff-*` | Differential storage pipeline |
+
+## Building the DuckDB extension
+
+The C++ extension requires vcpkg and, on macOS, a Homebrew-installed bison.
+
+<Steps>
+  <Step title="Clone and bootstrap vcpkg">
+    ```bash
+    git clone https://github.com/Microsoft/vcpkg.git
+    ./vcpkg/bootstrap-vcpkg.sh
+    export VCPKG_TOOLCHAIN_PATH=$(pwd)/vcpkg/scripts/buildsystems/vcpkg.cmake
+    ```
+  </Step>
+  <Step title="macOS only: install bison">
+    The system bison on macOS is too old for the DuckDB build system. Install a newer version with Homebrew and put it on your `PATH`:
+
+    ```bash
+    brew install bison
+    export PATH="/opt/homebrew/opt/bison/bin:$PATH"
+    ```
+  </Step>
+  <Step title="Build the extension">
+    ```bash
+    cd extensions/openduck && make
+    ```
+
+    This runs CMake, downloads gRPC/protobuf/Arrow via vcpkg, compiles the extension, and links it.
+  </Step>
+  <Step title="Verify the output">
+    The build produces two artifacts:
+
+    ```
+    extensions/openduck/build/release/duckdb
+    extensions/openduck/build/release/extension/openduck/openduck.duckdb_extension
+    ```
+
+    The `.duckdb_extension` file is the loadable binary you pass to `LOAD` in a DuckDB session.
+  </Step>
+</Steps>
+
+A convenience script at the repository root captures the common macOS/Linux setup:
+
+```bash
+# build_extension.sh
+cd extensions/openduck
+export VCPKG_TOOLCHAIN_PATH=/path/to/vcpkg/scripts/buildsystems/vcpkg.cmake
+export PATH="/opt/homebrew/opt/bison/bin:$PATH"
+make
+```
+
+## Loading the extension
+
+Because the extension is unsigned, every DuckDB connection must opt in explicitly:
+
+```python
+import duckdb
+
+con = duckdb.connect(config={"allow_unsigned_extensions": "true"})
+con.execute("LOAD 'extensions/openduck/build/release/extension/openduck/openduck.duckdb_extension';")
+con.execute("ATTACH 'openduck:mydb?endpoint=http://localhost:7878&token=your-token' AS cloud;")
+```
+
+To avoid hard-coding the path, set `OPENDUCK_EXTENSION_PATH`:
+
+```bash
+export OPENDUCK_EXTENSION_PATH=extensions/openduck/build/release/extension/openduck/openduck.duckdb_extension
+```
+
+The Python wrapper (`pip install -e clients/python`) reads this variable automatically and loads the extension for you.
+
+<Note>
+  Once the extension is published to the DuckDB extension repository, `INSTALL openduck; LOAD openduck;` will work without building from source or enabling unsigned extensions.
+</Note>
+
+## Running tests
+
+```bash
+# Rust unit + integration tests
+cargo test --workspace
+
+# Extension tests (requires vcpkg build to be complete)
+cd extensions/openduck && make test
+```

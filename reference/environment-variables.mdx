@@ -1,0 +1,210 @@
+---
+title: "OpenDuck environment variable reference"
+description: "All environment variables OpenDuck reads across the gateway, worker, CLI, and Python SDK — defaults, behavior when unset, and security notes for auth tokens."
+---
+
+OpenDuck reads configuration from environment variables for tokens, endpoints, extension paths, and concurrency limits. Variables are read at process startup; changing them at runtime has no effect on a running server. CLI flags always take precedence over environment variables where both exist.
+
+---
+
+## Variable reference
+
+| Variable | Component | Default | Description |
+|---|---|---|---|
+| `OPENDUCK_TOKEN` | Gateway, CLI, Python SDK | — | Access token for authenticating requests. |
+| `OPENDUCK_ENDPOINT` | Python SDK | `http://127.0.0.1:7878` | Gateway endpoint for the Python client. |
+| `OPENDUCK_WORKER_ADDRS` | Gateway | `http://127.0.0.1:9898` | Comma-separated static worker addresses. |
+| `OPENDUCK_HYBRID` | Gateway | — | Enable hybrid execution plan splitting. |
+| `OPENDUCK_MAX_IN_FLIGHT` | Gateway | `64` | Maximum concurrent in-flight fragment executions. |
+| `OPENDUCK_EXTENSION_PATH` | Python SDK | — | Path to the `.duckdb_extension` binary. |
+| `DATABASE_URL` | CLI (diff storage) | — | PostgreSQL URL for differential storage metadata. |
+| `RUST_LOG` | Gateway, Worker, CLI | — | Controls tracing output level. |
+
+---
+
+## `OPENDUCK_TOKEN`
+
+**Used by:** gateway (`execute_fragment`, `cancel_execution`), `openduck query`, `openduck cancel`, `openduck status`, Python SDK (`openduck.connect()`)
+
+The shared secret that authenticates client requests. The gateway compares the `access_token` field in each `ExecuteFragmentRequest` and `CancelRequest` against this value using constant-time byte comparison.
+
+```bash
+export OPENDUCK_TOKEN=your-secret-token
+```
+
+**When missing or empty:** The gateway enters dev mode and accepts any `access_token` value, including an empty string. This is intentional for local development — never deploy a gateway without `OPENDUCK_TOKEN` set in a networked environment.
+
+**When set:** Every `ExecuteFragment` and `CancelExecution` RPC must include a matching `access_token`. Mismatched or empty tokens are rejected with gRPC status `UNAUTHENTICATED`.
+
+<Warning>
+  When `OPENDUCK_TOKEN` is unset or empty, the gateway accepts unauthenticated connections from any client. Always set this variable in production.
+</Warning>
+
+In the Python SDK, `OPENDUCK_TOKEN` is the fallback when `token=` is not passed to `openduck.connect()`. If neither is set, `connect()` raises `ValueError`.
+
+The CLI reads `OPENDUCK_TOKEN` for the `query`, `cancel`, and `status` subcommands. The `--token` / `-p` flag overrides it.
+
+---
+
+## `OPENDUCK_ENDPOINT`
+
+**Used by:** Python SDK (`openduck.connect()`)
+
+The HTTP/gRPC base URL of the gateway. Used by the Python SDK when the `endpoint=` parameter is not passed to `openduck.connect()` and no `endpoint` query parameter is present in the URI.
+
+```bash
+export OPENDUCK_ENDPOINT=http://my-gateway.internal:7878
+```
+
+**Default:** `http://127.0.0.1:7878`
+
+**When missing:** Falls back to the default `http://127.0.0.1:7878`. This is correct for local development where gateway and client run on the same machine.
+
+The CLI uses `--endpoint` flags (with their own defaults of `http://127.0.0.1:7878`) and does not read `OPENDUCK_ENDPOINT` directly.
+
+---
+
+## `OPENDUCK_WORKER_ADDRS`
+
+**Used by:** gateway (`exec-gateway`)
+
+Comma-separated list of static worker gRPC endpoints. The gateway uses this list as a fallback when its dynamic worker registry (populated by `RegisterWorker` RPCs) is empty.
+
+```bash
+export OPENDUCK_WORKER_ADDRS=http://10.0.0.1:9898,http://10.0.0.2:9898
+```
+
+**Default:** `http://127.0.0.1:9898`
+
+**When missing:** Falls back to the default single-worker address, which is correct for the `openduck serve` mode where gateway and worker run in the same process on standard ports.
+
+The `openduck gateway --workers` flag sets this value programmatically and overrides the environment variable.
+
+---
+
+## `OPENDUCK_HYBRID`
+
+**Used by:** gateway (`exec-gateway`)
+
+Set to `1` or `true` (case-insensitive) to enable hybrid execution in the gateway. When enabled, the gateway inspects incoming SQL for `openduck_run('REMOTE', '...')` and `openduck_run('LOCAL', '...')` placement hints, splits the plan, inserts bridge operators at placement boundaries, and forwards only the `REMOTE` fragment to the worker.
+
+```bash
+export OPENDUCK_HYBRID=1
+# or
+export OPENDUCK_HYBRID=true
+```
+
+**When missing or any other value:** Hybrid mode is disabled. The gateway forwards SQL to a worker verbatim without inspecting or rewriting the plan.
+
+The `openduck --hybrid` flag sets `OPENDUCK_HYBRID=1` internally when the CLI starts the gateway. The environment variable is the canonical control surface for standalone gateway deployments.
+
+---
+
+## `OPENDUCK_MAX_IN_FLIGHT`
+
+**Used by:** gateway (`exec-gateway`)
+
+Maximum number of concurrent `ExecuteFragment` executions the gateway permits at once. Implemented as a Tokio semaphore — requests that exceed the limit block until a permit becomes available (they are queued, not rejected).
+
+```bash
+export OPENDUCK_MAX_IN_FLIGHT=128
+```
+
+**Default:** `64`
+
+**When missing or not a valid integer:** Falls back to `64`.
+
+Increase this value if you have many concurrent clients and sufficient worker capacity. Decrease it to protect workers from being overwhelmed.
+
+The `openduck --max-in-flight <n>` flag sets `OPENDUCK_MAX_IN_FLIGHT` internally.
+
+---
+
+## `OPENDUCK_EXTENSION_PATH`
+
+**Used by:** Python SDK (`openduck.connect()`, `find_extension()`), `duckdb_sdk_ducklake.py` example
+
+Absolute path to the `openduck.duckdb_extension` binary. When set, the Python SDK uses this path directly (if the file exists) without searching the build tree.
+
+```bash
+export OPENDUCK_EXTENSION_PATH=/path/to/openduck.duckdb_extension
+```
+
+**When missing:** The SDK searches the standard build output path relative to the package:
+
+```
+extensions/openduck/build/release/extension/openduck/openduck.duckdb_extension
+```
+
+If that path does not exist either, `connect()` falls back to `INSTALL openduck; LOAD openduck;`.
+
+Setting `OPENDUCK_EXTENSION_PATH` is recommended in CI and production deployments to make the extension path explicit and avoid relying on build tree layout assumptions.
+
+---
+
+## `DATABASE_URL`
+
+**Used by:** CLI — `openduck snapshot seal`, `openduck snapshot list`, `openduck gc`; worker (`--storage in-process` and `--storage fuse` modes)
+
+PostgreSQL connection URL for the differential storage metadata backend. OpenDuck uses PostgreSQL to store database registry entries, snapshot manifests, and layer metadata for differential storage.
+
+```bash
+export DATABASE_URL=postgres://user:password@localhost:5432/openduck_meta
+```
+
+**When missing:** Subcommands that require it (`snapshot`, `gc`) accept `--postgres` as an explicit flag. The worker ignores `DATABASE_URL` in `direct` storage mode.
+
+**When missing in in-process or fuse storage modes:** The worker fails to start — PostgreSQL metadata is required for differential storage. Pass `--postgres` or set `DATABASE_URL`.
+
+The `--postgres` flag (on `snapshot seal`, `snapshot list`, and `gc` subcommands) overrides `DATABASE_URL`.
+
+---
+
+## `RUST_LOG`
+
+**Used by:** gateway, worker, CLI (all Rust binaries via `tracing-subscriber`)
+
+Controls the log level and filter for `tracing` output. Follows the standard `tracing-subscriber` `EnvFilter` syntax.
+
+```bash
+# Show info from all crates
+export RUST_LOG=info
+
+# Debug from exec-gateway only
+export RUST_LOG=exec_gateway=debug
+
+# Trace everything
+export RUST_LOG=trace
+```
+
+**When missing:** The CLI startup code sets the log level based on the `-v` / `--verbose` flag count:
+
+| Flag | Effective level |
+|---|---|
+| (none) | `info` |
+| `-v` | `debug` |
+| `-vv` or more | `trace` |
+
+`RUST_LOG` is applied first via `EnvFilter::from_default_env()`, and the CLI's verbosity level is added as an additional directive. `RUST_LOG` directives take precedence for crates they match explicitly.
+
+---
+
+## Setting multiple variables
+
+For local development, collect all variables in a `.env` file and source it before starting the server:
+
+```bash
+# .env (never commit secrets)
+export OPENDUCK_TOKEN=dev-token
+export OPENDUCK_WORKER_ADDRS=http://127.0.0.1:9898
+export OPENDUCK_HYBRID=1
+export OPENDUCK_MAX_IN_FLIGHT=64
+export DATABASE_URL=postgres://postgres:postgres@localhost:5432/openduck
+export OPENDUCK_EXTENSION_PATH=extensions/openduck/build/release/extension/openduck/openduck.duckdb_extension
+export RUST_LOG=info
+```
+
+```bash
+source .env
+cargo run -p openduck -- serve -d mydb
+```

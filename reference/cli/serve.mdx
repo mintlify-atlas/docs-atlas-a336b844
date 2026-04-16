@@ -1,0 +1,196 @@
+---
+title: "openduck serve — start the OpenDuck server"
+description: "Launch an OpenDuck gateway and embedded worker together in a single process — the default mode when openduck is invoked without a subcommand. Covers all flags."
+---
+
+`openduck serve` is the default operating mode: it starts an embedded DuckDB worker and a gateway in the same process, wires them together over a loopback gRPC connection, and exposes a single public endpoint for clients. This is the quickest way to get OpenDuck running — no separate process management required. The gateway listens for incoming Arrow IPC requests, forwards them to the internal worker, and streams results back to the caller. A graceful shutdown handler drains in-flight executions for up to five seconds before exiting.
+
+<Note>
+  `openduck serve` is invoked by running `openduck` with no subcommand. The flags below are defined on the top-level `Cli` struct and apply only in serve mode (not when a subcommand such as `gateway` or `worker` is used).
+</Note>
+
+## Usage
+
+```bash
+openduck [FLAGS]
+```
+
+## Flags
+
+### Connection
+
+<ParamField path="--db" type="string" required={false}>
+  Database name or file path passed to DuckDB. Omit to use an in-memory database. Required when `--storage` is `in-process`.
+
+  Short form: `-d`
+</ParamField>
+
+<ParamField path="--token" type="string" required={false}>
+  Access token for authenticating client requests. Takes precedence over the `OPENDUCK_TOKEN` environment variable.
+
+  Short form: `-p`
+
+  Environment variable: `OPENDUCK_TOKEN`
+</ParamField>
+
+<ParamField path="--listen" type="string" required={false} default="0.0.0.0:7878">
+  Listen address for the public gateway endpoint. Clients and the DuckDB extension connect here.
+
+  Short form: `-l`
+</ParamField>
+
+<ParamField path="--worker-listen" type="string" required={false} default="127.0.0.1:9898">
+  Internal listen address for the embedded worker. The gateway connects to this address over loopback. Change it only if port 9898 conflicts with another service.
+</ParamField>
+
+### Storage
+
+<ParamField path="--storage" type="direct | fuse | in-process" required={false} default="direct">
+  Storage backend for the worker.
+
+  | Value | Description |
+  |---|---|
+  | `direct` | No differential storage. DuckDB reads and writes a local file or uses in-memory storage. |
+  | `fuse` | Differential storage via a FUSE mount (Linux only). Requires `openduck-fuse` to be running and `--mountpoint` to be set. |
+  | `in-process` | Differential storage via the in-process `StorageBackend` (cross-platform, experimental). Requires `--db`, `--postgres`, and `--data-dir`. |
+</ParamField>
+
+<ParamField path="--mountpoint" type="string" required={false}>
+  Filesystem path for the FUSE mountpoint. Required when `--storage fuse` is set; ignored otherwise.
+</ParamField>
+
+<ParamField path="--postgres" type="string" required={false}>
+  PostgreSQL connection URL used to store differential storage metadata (layers, snapshots, extent maps). Required for `--storage fuse` and `--storage in-process`.
+
+  Environment variable: `DATABASE_URL`
+</ParamField>
+
+<ParamField path="--data-dir" type="string" required={false}>
+  Directory on disk where sealed storage layers (segment files) are written. Required for `--storage fuse` and `--storage in-process`.
+</ParamField>
+
+<ParamField path="--ducklake-metadata" type="string" required={false}>
+  DuckLake metadata connection string (e.g. a PostgreSQL URL or a path to a SQLite/DuckDB file). When set, the worker attaches a DuckLake catalog at startup.
+</ParamField>
+
+<ParamField path="--ducklake-data" type="string" required={false}>
+  DuckLake data path — typically an object storage prefix such as `s3://bucket/prefix/`. Used together with `--ducklake-metadata`.
+</ParamField>
+
+### Execution
+
+<ParamField path="--hybrid" type="boolean" required={false} default="false">
+  Enable hybrid execution. When set, the gateway splits query plans into `LOCAL` and `REMOTE` fragments and inserts bridge operators at fragment boundaries so that only intermediate results cross the wire. Sets the `OPENDUCK_HYBRID=1` environment variable internally.
+</ParamField>
+
+<ParamField path="--max-in-flight" type="integer" required={false} default="64">
+  Maximum number of concurrent executions the gateway will accept before back-pressuring callers. Sets `OPENDUCK_MAX_IN_FLIGHT` internally.
+</ParamField>
+
+### Diagnostics
+
+<ParamField path="--verbose" type="count" required={false}>
+  Increase log verbosity. Pass once (`-v`) for `debug` level, twice (`-vv`) for `trace` level. The default level is `info`.
+
+  Short form: `-v`
+</ParamField>
+
+<ParamField path="--config" type="path" required={false}>
+  Path to a TOML configuration file. CLI flags always take precedence over values in the file. See [TOML configuration](#toml-configuration) below.
+</ParamField>
+
+## Examples
+
+### Direct storage (default)
+
+The simplest way to start OpenDuck with a persistent DuckDB file:
+
+```bash
+export OPENDUCK_TOKEN=my-secret-token
+openduck -d mydb.duckdb
+```
+
+### In-memory database
+
+Omit `--db` to use a transient in-memory DuckDB. All data is lost when the process exits.
+
+```bash
+openduck --token my-secret-token
+```
+
+### In-process differential storage
+
+```bash
+openduck \
+  --db mydb \
+  --storage in-process \
+  --postgres "postgres://user:pass@localhost:5432/openduck" \
+  --data-dir /var/openduck/layers \
+  --token my-secret-token
+```
+
+### FUSE-backed differential storage (Linux)
+
+```bash
+# Start the FUSE daemon first
+openduck-fuse \
+  --postgres "postgres://user:pass@localhost:5432/openduck" \
+  --data-dir /var/openduck/layers \
+  --mountpoint /mnt/openduck
+
+# Then start the server
+openduck \
+  --db mydb \
+  --storage fuse \
+  --mountpoint /mnt/openduck \
+  --token my-secret-token
+```
+
+### Hybrid execution with a custom listen address
+
+```bash
+openduck \
+  --db mydb \
+  --listen 0.0.0.0:8080 \
+  --hybrid \
+  --max-in-flight 128 \
+  --token my-secret-token
+```
+
+### With a config file
+
+```bash
+openduck --config /etc/openduck/config.toml
+```
+
+## TOML configuration
+
+Any flag that can be passed on the command line can also be set in a TOML file. CLI flags always override file values. Create a file such as `/etc/openduck/config.toml`:
+
+```toml
+token        = "my-secret-token"
+listen       = "0.0.0.0:7878"
+worker_listen = "127.0.0.1:9898"
+hybrid       = false
+max_in_flight = 64
+postgres     = "postgres://user:pass@localhost:5432/openduck"
+data_dir     = "/var/openduck/layers"
+```
+
+## Example startup log
+
+When the server starts successfully you will see a structured log line at `info` level:
+
+```
+2024-01-15T12:00:00Z  INFO starting openduck storage=Direct db="mydb.duckdb" duckdb="1.1.0" worker=127.0.0.1:9898 gateway=0.0.0.0:7878 hybrid=false max_in_flight=64
+```
+
+On `Ctrl+C` the server drains in-flight requests and logs:
+
+```
+2024-01-15T12:05:00Z  INFO shutting down — draining in-flight requests...
+```
+
+<Tip>
+  Run with `-v` during development to see per-request debug logs including execution IDs, fragment routing, and Arrow IPC batch sizes.
+</Tip>

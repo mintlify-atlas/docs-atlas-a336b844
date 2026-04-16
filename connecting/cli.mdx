@@ -1,0 +1,160 @@
+---
+title: "Query OpenDuck from the command line"
+description: "Run SQL against a remote OpenDuck database using the openduck CLI subcommand or the standard duckdb CLI with LOAD and ATTACH, with table, JSON, and CSV output."
+---
+
+There are two ways to query OpenDuck from a terminal. The `openduck query` subcommand is the quickest path — it handles extension loading and connection setup for you. The `duckdb` CLI gives you a full interactive session where you manage `LOAD` and `ATTACH` yourself. Both approaches accept the same URI schemes (`openduck:` and `od:`) and the same environment variables.
+
+## Prerequisites
+
+- DuckDB CLI installed. See the [DuckDB installation page](https://duckdb.org/docs/installation).
+- An OpenDuck gateway running and `OPENDUCK_TOKEN` set.
+
+```bash
+export OPENDUCK_TOKEN=your-token
+```
+
+## Using the openduck CLI
+
+The unified `openduck` binary includes a `query` subcommand that loads the extension, attaches the database, and prints results — no manual SQL setup required.
+
+<Steps>
+  <Step title="Build the backend and CLI">
+    ```bash
+    cargo build --workspace
+    ```
+  </Step>
+  <Step title="Set your token">
+    ```bash
+    export OPENDUCK_TOKEN=your-token
+    ```
+  </Step>
+  <Step title="Run a query">
+    ```bash
+    openduck query --endpoint http://localhost:7878 "SELECT * FROM users LIMIT 10"
+    ```
+  </Step>
+</Steps>
+
+### Output formats
+
+Use `--format` to control how results are printed.
+
+<Tabs>
+  <Tab title="Table (default)">
+    ```bash
+    openduck query "SELECT count(*) FROM events"
+    ```
+  </Tab>
+  <Tab title="JSON">
+    ```bash
+    openduck query --format json "SELECT id, name FROM users LIMIT 5"
+    ```
+  </Tab>
+  <Tab title="CSV">
+    ```bash
+    openduck query --format csv "SELECT * FROM sales" > sales.csv
+    ```
+  </Tab>
+</Tabs>
+
+## Using the duckdb CLI
+
+The `duckdb` CLI requires the `-unsigned` flag because the openduck extension is not yet published to the DuckDB extension repository and must be loaded from a local path.
+
+### One-liner queries
+
+```bash
+duckdb -unsigned -c "
+  LOAD 'extensions/openduck/build/release/extension/openduck/openduck.duckdb_extension';
+  ATTACH 'openduck:mydb?token=your-token' AS cloud;
+  SELECT * FROM cloud.users LIMIT 10;
+"
+```
+
+### Interactive session
+
+```bash
+duckdb -unsigned
+```
+
+Then at the `D` prompt:
+
+```sql
+LOAD 'extensions/openduck/build/release/extension/openduck/openduck.duckdb_extension';
+ATTACH 'openduck:mydb?endpoint=http://localhost:7878&token=your-token' AS cloud;
+SELECT * FROM cloud.users LIMIT 10;
+```
+
+### Named database with the od: shorthand
+
+```bash
+duckdb -unsigned -c "
+  LOAD 'extensions/openduck/build/release/extension/openduck/openduck.duckdb_extension';
+  ATTACH 'od:analytics?token=your-token' AS cloud;
+  SELECT count(*) FROM cloud.events;
+"
+```
+
+### Custom endpoint for local development
+
+```bash
+duckdb -unsigned -c "
+  LOAD 'extensions/openduck/build/release/extension/openduck/openduck.duckdb_extension';
+  ATTACH 'openduck:dev_db?endpoint=http://localhost:7878&token=dev-token' AS cloud;
+  SHOW TABLES FROM cloud;
+"
+```
+
+### Hybrid: remote database with a local file attached
+
+Attach a local `.duckdb` file alongside the remote database to join across them in one query.
+
+```bash
+duckdb -unsigned
+```
+
+```sql
+LOAD 'extensions/openduck/build/release/extension/openduck/openduck.duckdb_extension';
+ATTACH 'openduck:warehouse?token=your-token' AS cloud;
+ATTACH 'local_data.duckdb' AS local;
+
+SELECT l.category, SUM(cloud.events.revenue)
+FROM local.products l
+JOIN cloud.events ON l.product_id = cloud.events.product_id
+GROUP BY l.category;
+```
+
+### Read-only snapshot
+
+Pass a `snapshot` query parameter to pin the connection to a specific snapshot ID.
+
+```bash
+duckdb -unsigned -c "
+  LOAD 'extensions/openduck/build/release/extension/openduck/openduck.duckdb_extension';
+  ATTACH 'openduck:my_db?snapshot=abc123&token=your-token' AS cloud;
+  SELECT count(*) FROM cloud.users;
+"
+```
+
+<Note>
+  Once the openduck extension is published to the DuckDB extension repository, you will be able to omit the `-unsigned` flag and use `INSTALL openduck; LOAD openduck;` instead of a full path.
+</Note>
+
+## Avoiding hard-coded paths
+
+Set `OPENDUCK_EXTENSION_PATH` so you do not need to repeat the full extension path in every command.
+
+```bash
+export OPENDUCK_EXTENSION_PATH=extensions/openduck/build/release/extension/openduck/openduck.duckdb_extension
+```
+
+Then reference it in your SQL:
+
+```sql
+LOAD getenv('OPENDUCK_EXTENSION_PATH');
+```
+
+<Tip>
+  The `openduck` Python wrapper and the `openduck query` subcommand both read `OPENDUCK_EXTENSION_PATH` automatically.
+</Tip>

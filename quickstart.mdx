@@ -1,80 +1,182 @@
 ---
-title: "Quickstart"
-description: "Start building awesome documentation in minutes"
+title: "Get started with OpenDuck"
+description: "Build the Rust backend, compile the DuckDB extension, start the server, and run your first hybrid query across local and remote data in five steps."
 ---
 
-## Get started in three steps
-
-Get your documentation site running locally and make your first customization.
-
-### Step 1: Set up your local environment
-
-<AccordionGroup>
-  <Accordion icon="copy" title="Clone your docs locally">
-    During the onboarding process, you created a GitHub repository with your docs content if you didn't already have one. You can find a link to this repository in your [dashboard](https://dashboard.mintlify.com).
-    
-    To clone the repository locally so that you can make and preview changes to your docs, follow the [Cloning a repository](https://docs.github.com/en/repositories/creating-and-managing-repositories/cloning-a-repository) guide in the GitHub docs.
-  </Accordion>
-  <Accordion icon="rectangle-terminal" title="Start the preview server">
-    1. Install the Mintlify CLI: `npm i -g mint`
-    2. Navigate to your docs directory and run: `mint dev`
-    3. Open `http://localhost:3000` to see your docs live!
-    
-    <Tip>Your preview updates automatically as you edit files.</Tip>
-  </Accordion>
-</AccordionGroup>
-
-### Step 2: Deploy your changes
-
-<AccordionGroup>
-  <Accordion icon="github" title="Install our GitHub app">
-    Install the Mintlify GitHub app from your [dashboard](https://dashboard.mintlify.com/settings/organization/github-app).
-    
-    Our GitHub app automatically deploys your changes to your docs site, so you don't need to manage deployments yourself.
-</Accordion>
-<Accordion icon="palette" title="Update your site name and colors">
-    For a first change, let's update the name and colors of your docs site.
-
-    1. Open `docs.json` in your editor.
-    2. Change the `"name"` field to your project name.
-    3. Update the `"colors"` to match your brand.
-    4. Save and see your changes instantly at `http://localhost:3000`.
-
-    <Tip>Try changing the primary color to see an immediate difference!</Tip>
-  </Accordion>
-</AccordionGroup>
-
-### Step 3: Go live
-
-<Accordion icon="rocket" title="Publish your docs">
-  1. Commit and push your changes.
-  2. Your docs will update and be live in moments!
-</Accordion>
-
-## Next steps
-
-Now that you have your docs running, explore these key features:
-
-<CardGroup cols={2}>
-
-<Card title="Write Content" icon="pen-to-square" href="/essentials/markdown">
-  Learn MDX syntax and start writing your documentation.
-</Card>
-
-<Card title="Customize style" icon="palette" href="/essentials/settings">
-  Make your docs match your brand perfectly.
-</Card>
-
-<Card title="Add code examples" icon="square-code" href="/essentials/code">
-  Include syntax-highlighted code blocks.
-</Card>
-
-<Card title="API documentation" icon="code" href="/api-reference/introduction">
-  Auto-generate API docs from OpenAPI specs.
-</Card>
-
-</CardGroup>
+OpenDuck requires two build artifacts: the Rust gateway and worker binaries, and the DuckDB C++ extension that implements the `openduck:` attach scheme. This guide walks you through building both, starting the server, and connecting from Python, the CLI, or Rust.
 
 <Note>
-  **Need help?** See our [full documentation](https://mintlify.com/docs) or join our [community](https://mintlify.com/community).
+  The OpenDuck extension is not yet published to the DuckDB extension repository. You must build it from source and load it with `allow_unsigned_extensions` enabled.
 </Note>
+
+<Steps>
+  <Step title="Clone and build the backend">
+    Clone the repository and build all Rust crates in the workspace:
+
+    ```bash
+    git clone https://github.com/CITGuru/openduck
+    cd openduck
+    cargo build --workspace
+    ```
+
+    This builds the gateway, worker, CLI, differential storage crates, and protobuf code.
+  </Step>
+
+  <Step title="Build the DuckDB extension">
+    The DuckDB extension is a C++ loadable binary that implements the `StorageExtension` and `Catalog` interfaces. Build it with:
+
+    ```bash
+    cd extensions/openduck && make
+    ```
+
+    <Tip>
+      On macOS, you need `bison` installed (`brew install bison`) and `vcpkg` for dependency management. See `extensions/openduck/README.md` for full prerequisites.
+    </Tip>
+
+    The built extension binary is placed at:
+
+    ```
+    extensions/openduck/build/release/extension/openduck/openduck.duckdb_extension
+    ```
+
+    Set `OPENDUCK_EXTENSION_PATH` to avoid hard-coding this path in every connection:
+
+    ```bash
+    export OPENDUCK_EXTENSION_PATH=extensions/openduck/build/release/extension/openduck/openduck.duckdb_extension
+    ```
+  </Step>
+
+  <Step title="Start the server">
+    The default `serve` mode starts a gateway and a worker in a single process:
+
+    ```bash
+    export OPENDUCK_TOKEN=your-token
+    cargo run -p openduck -- serve -d mydb --token your-token
+    ```
+
+    <Info>
+      The `-d mydb` flag sets the database name. Omit it for an in-memory database. The gateway listens on `0.0.0.0:7878` by default.
+    </Info>
+
+    To enable hybrid execution (split queries across local and remote):
+
+    ```bash
+    cargo run -p openduck -- serve -d mydb --token your-token --hybrid
+    ```
+  </Step>
+
+  <Step title="Connect to the server">
+    <Tabs>
+      <Tab title="Python (openduck wrapper)">
+        The `openduck` package auto-detects the extension from the build tree or `OPENDUCK_EXTENSION_PATH`:
+
+        ```bash
+        pip install -e clients/python
+        export OPENDUCK_TOKEN=your-token
+        ```
+
+        ```python
+        import openduck
+
+        con = openduck.connect("mydb")
+        con.sql("SELECT 1 AS x").show()
+        ```
+      </Tab>
+      <Tab title="Python (DuckDB SDK)">
+        Use the DuckDB Python SDK directly with explicit extension loading:
+
+        ```python
+        import duckdb
+
+        con = duckdb.connect(config={"allow_unsigned_extensions": "true"})
+        con.execute("LOAD 'extensions/openduck/build/release/extension/openduck/openduck.duckdb_extension';")
+        con.execute("ATTACH 'openduck:mydb?endpoint=http://localhost:7878&token=your-token' AS cloud;")
+
+        con.sql("SELECT * FROM cloud.users LIMIT 10").show()
+        ```
+      </Tab>
+      <Tab title="DuckDB CLI">
+        Use the `duckdb` CLI with the `-unsigned` flag:
+
+        ```bash
+        duckdb -unsigned -c "
+          LOAD 'extensions/openduck/build/release/extension/openduck/openduck.duckdb_extension';
+          ATTACH 'openduck:mydb?token=your-token' AS cloud;
+          SELECT * FROM cloud.users LIMIT 10;
+        "
+        ```
+      </Tab>
+      <Tab title="Rust">
+        Use the `duckdb` crate with the extension loaded via SQL:
+
+        ```rust
+        use duckdb::Connection;
+
+        let conn = Connection::open_in_memory()?;
+        conn.execute_batch(r"
+            SET allow_unsigned_extensions = true;
+            LOAD 'extensions/openduck/build/release/extension/openduck/openduck.duckdb_extension';
+            ATTACH 'openduck:mydb?endpoint=http://localhost:7878&token=xxx' AS cloud;
+        ")?;
+
+        let mut stmt = conn.prepare("SELECT * FROM cloud.users LIMIT 10")?;
+        ```
+      </Tab>
+    </Tabs>
+
+    <Warning>
+      The extension is unsigned. Every DuckDB connection must have `allow_unsigned_extensions` set to `true` (or the `-unsigned` flag on the CLI) and must `LOAD` the extension explicitly by its full file path.
+    </Warning>
+  </Step>
+
+  <Step title="Run your first hybrid query">
+    With the server running and connected, try a hybrid query that joins local and remote data:
+
+    ```python
+    import openduck
+
+    con = openduck.connect("mydb")
+
+    # Pure remote query — resolved transparently via the catalog
+    con.sql("SELECT * FROM cloud.users LIMIT 10").show()
+
+    # Hybrid query — local table joined with remote table
+    # Uses con.raw to access the underlying DuckDB connection
+    con.raw.execute("CREATE TABLE local_products (id INT, name VARCHAR)")
+    con.raw.execute("INSERT INTO local_products VALUES (1, 'Widget'), (2, 'Gadget')")
+
+    con.raw.sql("""
+      SELECT p.name, s.amount
+      FROM local_products p
+      JOIN cloud.sales s ON p.id = s.product_id
+    """).show()
+    ```
+
+    <Tip>
+      Use `con.raw` to access the underlying `duckdb.DuckDBPyConnection` for local operations, hybrid JOINs, or any DuckDB feature not exposed by `OpenDuckConnection`.
+    </Tip>
+  </Step>
+</Steps>
+
+## What's next
+
+<CardGroup cols={2}>
+  <Card title="Architecture" icon="diagram-project" href="/architecture">
+    Understand how the gateway, workers, extension, and storage layers fit together.
+  </Card>
+  <Card title="Connect with Python" icon="python" href="/connecting/python">
+    Full reference for the openduck Python package and all connection options.
+  </Card>
+  <Card title="Differential storage" icon="layer-group" href="/concepts/differential-storage">
+    Learn how append-only layers, snapshots, and PostgreSQL metadata power safe concurrent writes.
+  </Card>
+  <Card title="Hybrid execution" icon="split" href="/concepts/hybrid-execution">
+    Learn how a single SQL query splits across local and remote DuckDB instances.
+  </Card>
+  <Card title="Deploy with Docker" icon="docker" href="/deployment/docker">
+    Run OpenDuck with Docker Compose, Postgres, and MinIO for object storage.
+  </Card>
+  <Card title="CLI reference" icon="terminal" href="/reference/cli/serve">
+    Full reference for the openduck command-line tool.
+  </Card>
+</CardGroup>

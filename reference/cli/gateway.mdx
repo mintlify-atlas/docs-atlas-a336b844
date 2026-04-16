@@ -1,0 +1,135 @@
+---
+title: "openduck gateway — run the gateway process"
+description: "Start a standalone gateway that routes Arrow IPC queries to one or more external worker processes registered via gRPC or static configuration."
+---
+
+`openduck gateway` starts the routing layer without an embedded worker. In this mode the gateway connects to workers that are already running — either listed statically via `--workers` or registered dynamically at runtime through the `RegisterWorker` RPC. Use gateway-only mode when you want to scale workers independently, run workers on separate hosts, or manage the gateway and compute tiers with different resource limits, replicas, or deployment lifecycles.
+
+<Note>
+  Top-level flags (`--token`, `--hybrid`, `--max-in-flight`, `--verbose`, `--config`) must be placed **before** the `gateway` subcommand on the command line. Flags specific to the gateway subcommand (`--listen`, `--workers`) are placed **after** it.
+</Note>
+
+## Usage
+
+```bash
+openduck [TOP-LEVEL FLAGS] gateway [FLAGS]
+```
+
+## Gateway flags
+
+<ParamField path="--listen" type="string" required={false} default="0.0.0.0:7878">
+  Address and port the gateway binds to for incoming client connections. Clients and the DuckDB extension connect here via gRPC.
+
+  Short form: `-l`
+</ParamField>
+
+<ParamField path="--workers" type="string" required={false} default="http://127.0.0.1:9898">
+  Comma-separated list of worker base URLs. The gateway connects to each address at startup and includes them in the routing pool. Workers may also self-register via the `RegisterWorker` RPC (see [dynamic registration](#dynamic-worker-registration)).
+
+  Environment variable: `OPENDUCK_WORKER_ADDRS`
+
+  Example: `http://worker-1:9898,http://worker-2:9898,http://worker-3:9898`
+</ParamField>
+
+## Top-level flags (apply to gateway)
+
+<ParamField path="--token" type="string" required={false}>
+  Access token used to authenticate incoming client requests. Takes precedence over the `OPENDUCK_TOKEN` environment variable.
+
+  Short form: `-p`
+
+  Environment variable: `OPENDUCK_TOKEN`
+</ParamField>
+
+<ParamField path="--hybrid" type="boolean" required={false} default="false">
+  Enable hybrid execution. When set, the gateway splits query plans into `LOCAL` and `REMOTE` fragments and inserts bridge operators at fragment boundaries.
+</ParamField>
+
+<ParamField path="--max-in-flight" type="integer" required={false} default="64">
+  Maximum number of concurrent executions the gateway accepts before back-pressuring callers. Sets `OPENDUCK_MAX_IN_FLIGHT` internally.
+</ParamField>
+
+<ParamField path="--verbose" type="count" required={false}>
+  Increase log verbosity. Pass once (`-v`) for `debug`, twice (`-vv`) for `trace`. Default is `info`.
+
+  Short form: `-v`
+</ParamField>
+
+<ParamField path="--config" type="path" required={false}>
+  Path to a TOML configuration file. CLI flags always take precedence over file values.
+</ParamField>
+
+## Dynamic worker registration
+
+Workers can call the `RegisterWorker` RPC on the gateway to join the routing pool without being listed in `--workers` at startup time. This is the mechanism used by `openduck worker --gateway <URL>`.
+
+| Parameter | Value |
+|---|---|
+| Heartbeat interval | 30 seconds (sent by worker) |
+| Heartbeat TTL | 90 seconds (gateway-side) |
+| Reaper interval | 30 seconds (gateway evicts stale workers) |
+
+If a worker misses enough heartbeats that its registration expires, the gateway removes it from the pool and the worker will attempt to re-register automatically. See [`openduck worker`](/reference/cli/worker) for details on the worker side of this protocol.
+
+<Warning>
+  Static workers listed in `--workers` are not subject to heartbeat eviction — they remain in the pool even if they become unreachable. Use dynamic registration (`--gateway` on the worker) for deployments where workers may restart frequently.
+</Warning>
+
+## Examples
+
+### Gateway with static workers
+
+```bash
+openduck \
+  --token my-secret-token \
+  gateway \
+  --listen 0.0.0.0:7878 \
+  --workers "http://worker-1.internal:9898,http://worker-2.internal:9898"
+```
+
+### Gateway waiting for workers to self-register
+
+Start the gateway with no static workers; workers will join by calling `RegisterWorker`:
+
+```bash
+openduck --token my-secret-token gateway --listen 0.0.0.0:7878 --workers ""
+```
+
+### Workers registering with the gateway
+
+On each worker host, pass `--gateway` to trigger automatic registration:
+
+```bash
+# On worker host 1
+openduck worker --listen 0.0.0.0:9898 --db shard1.duckdb --gateway http://gateway:7878
+
+# On worker host 2
+openduck worker --listen 0.0.0.0:9898 --db shard2.duckdb --gateway http://gateway:7878
+```
+
+### Hybrid execution
+
+```bash
+openduck \
+  --token my-secret-token \
+  --hybrid \
+  --max-in-flight 128 \
+  gateway \
+  --listen 0.0.0.0:7878 \
+  --workers "http://worker-1:9898,http://worker-2:9898"
+```
+
+### Using the environment variable for workers
+
+```bash
+export OPENDUCK_TOKEN=my-secret-token
+export OPENDUCK_WORKER_ADDRS="http://worker-1:9898,http://worker-2:9898"
+
+openduck gateway --listen 0.0.0.0:7878
+```
+
+## Example startup log
+
+```
+2024-01-15T12:00:00Z  INFO starting gateway addr=0.0.0.0:7878 worker_list=["http://worker-1:9898","http://worker-2:9898"]
+```

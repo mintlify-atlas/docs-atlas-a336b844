@@ -1,0 +1,181 @@
+---
+title: "Attach OpenDuck databases in DuckDB SQL"
+description: "Load the openduck extension and ATTACH with openduck: or od: URI schemes to query remote tables, run hybrid joins, and pin to snapshots from any DuckDB session."
+---
+
+Any DuckDB session — Python SDK, CLI, Rust crate, or Node.js package — can attach a remote OpenDuck database using a single `ATTACH` statement. The openduck extension implements DuckDB's `StorageExtension` and `Catalog` interfaces, so remote tables appear as first-class catalog entries that participate in JOINs, CTEs, and the optimizer alongside local tables. No special client library is required.
+
+## Load the extension
+
+The openduck extension is not yet published to DuckDB's extension repository, so you must load it from a local build path. Enable unsigned extensions first, then `LOAD` with the full path.
+
+```sql
+SET allow_unsigned_extensions = true;
+LOAD '/path/to/extensions/openduck/build/release/extension/openduck/openduck.duckdb_extension';
+```
+
+The standard build output path after running `cd extensions/openduck && make` is:
+
+```
+extensions/openduck/build/release/extension/openduck/openduck.duckdb_extension
+```
+
+<Warning>
+  `SET allow_unsigned_extensions = true` must appear before `LOAD`. Unsigned extension loading is a per-connection setting. You must re-enable it each time you open a new DuckDB connection.
+</Warning>
+
+<Note>
+  Once the extension is published to the DuckDB extension repository, `INSTALL openduck; LOAD openduck;` will work without building from source or enabling unsigned extensions.
+</Note>
+
+## Using `OPENDUCK_EXTENSION_PATH`
+
+Set the environment variable before starting your DuckDB session to avoid hard-coding the build path.
+
+```bash
+export OPENDUCK_EXTENSION_PATH=extensions/openduck/build/release/extension/openduck/openduck.duckdb_extension
+```
+
+Then reference it in SQL:
+
+```sql
+LOAD getenv('OPENDUCK_EXTENSION_PATH');
+```
+
+## ATTACH syntax
+
+```sql
+ATTACH 'openduck:<database>?endpoint=<url>&token=<token>' AS <alias>;
+```
+
+| Component | Description |
+|---|---|
+| `openduck:` or `od:` | URI scheme. Both are equivalent. |
+| `<database>` | Remote database name, e.g. `mydb`. |
+| `endpoint` | Gateway URL. Defaults to `http://127.0.0.1:7878` if omitted and `OPENDUCK_ENDPOINT` is not set. |
+| `token` | Access token. Falls back to the `OPENDUCK_TOKEN` environment variable. |
+| `AS <alias>` | SQL alias used to qualify remote table names: `<alias>.<table>`. |
+
+## Full example
+
+```sql
+SET allow_unsigned_extensions = true;
+LOAD 'extensions/openduck/build/release/extension/openduck/openduck.duckdb_extension';
+
+ATTACH 'openduck:mydb?endpoint=http://localhost:7878&token=xxx' AS cloud;
+
+SELECT * FROM cloud.users;
+```
+
+## URI scheme variants
+
+Both `openduck:` and `od:` are accepted everywhere DuckDB reads the attach string.
+
+<CodeGroup>
+
+```sql openduck: scheme
+ATTACH 'openduck:mydb?endpoint=http://localhost:7878&token=your-token' AS cloud;
+```
+
+```sql od: scheme
+ATTACH 'od:mydb?endpoint=http://localhost:7878&token=your-token' AS cloud;
+```
+
+</CodeGroup>
+
+You can also omit the endpoint when `OPENDUCK_ENDPOINT` is set:
+
+```sql
+ATTACH 'od:analytics?token=your-token' AS cloud;
+```
+
+## Querying remote tables
+
+After attaching, qualify table names with the alias you chose.
+
+```sql
+-- Basic select
+SELECT * FROM cloud.users LIMIT 10;
+
+-- Aggregation
+SELECT department, count(*) AS headcount, avg(salary) AS avg_salary
+FROM cloud.employees
+WHERE active = true
+GROUP BY department
+ORDER BY headcount DESC;
+
+-- Show all tables in the remote database
+SHOW TABLES FROM cloud;
+```
+
+## Hybrid joins
+
+Because OpenDuck registers remote tables in DuckDB's own catalog, you can join them with local tables in a single query. The gateway splits the plan, labels each operator `LOCAL` or `REMOTE`, and bridges intermediate results over Arrow IPC.
+
+```sql
+-- Join a remote table with a local table
+SELECT *
+FROM local_products l
+JOIN cloud.sales s ON l.id = s.product_id;
+```
+
+```sql
+-- Cross-catalog: local DuckLake table joined with a remote OpenDuck table
+SELECT
+    r.name,
+    r.email,
+    l.label AS region_label
+FROM cloud.users r
+JOIN local_lake.region_labels l ON r.region = l.region
+ORDER BY r.joined_at DESC
+LIMIT 20;
+```
+
+```sql
+-- Materialize a remote snapshot into a local table for offline analysis
+CREATE TABLE local_events_snapshot AS
+SELECT * FROM cloud.events
+WHERE event_date >= '2025-06-01';
+```
+
+## Multiple attached databases
+
+Attach several remote databases in the same session to compare or join across environments.
+
+```sql
+ATTACH 'openduck:production?token=prod-tok' AS prod;
+ATTACH 'openduck:staging?token=stg-tok&endpoint=http://staging:7878' AS stg;
+
+SELECT 'prod' AS env, count(*) FROM prod.users
+UNION ALL
+SELECT 'stg', count(*) FROM stg.users;
+```
+
+## Read-only snapshot
+
+Pin the connection to a specific snapshot ID for consistent, point-in-time reads.
+
+```sql
+ATTACH 'openduck:my_db?snapshot=abc123&token=your-token' AS cloud;
+
+SELECT count(*) FROM cloud.users;
+```
+
+## Python SDK example
+
+The same SQL runs unchanged through `duckdb.connect()` in Python.
+
+```python
+import duckdb
+
+con = duckdb.connect(config={"allow_unsigned_extensions": "true"})
+con.execute("LOAD 'extensions/openduck/build/release/extension/openduck/openduck.duckdb_extension';")
+con.execute("ATTACH 'openduck:mydb?endpoint=http://localhost:7878&token=xxx' AS cloud;")
+
+con.sql("SELECT * FROM cloud.users LIMIT 10").show()
+con.sql("SELECT * FROM local.t JOIN cloud.t2 ON local.t.id = cloud.t2.id").show()
+```
+
+<Tip>
+  The `openduck` Python wrapper (`pip install -e clients/python`) handles `SET allow_unsigned_extensions`, `LOAD`, and `ATTACH` automatically. Use it when you want a simpler connection API. See [Connect to OpenDuck with Python](/connecting/python) for details.
+</Tip>

@@ -1,0 +1,188 @@
+---
+title: "Deploy OpenDuck with Docker Compose"
+description: "Spin up Postgres metadata and MinIO object storage with docker-compose.yml, or add the full gateway and worker stack with docker-compose.full.yml."
+---
+
+Docker Compose is the fastest way to get OpenDuck's infrastructure dependencies running. The base `docker-compose.yml` starts Postgres and MinIO — the two external services every deployment needs. The full compose file (`docker-compose.full.yml`) adds pre-built gateway, worker, and optional FUSE containers so you can run the entire stack without building locally.
+
+## Infrastructure only: docker-compose.yml
+
+Use this when you're running the `openduck` binary locally (or via `cargo run`) and only need the backing services:
+
+```bash
+docker compose -f docker/docker-compose.yml up -d
+```
+
+### Services
+
+<CardGroup cols={2}>
+  <Card title="Postgres 16" icon="database">
+    Stores differential storage metadata (snapshots, extents, layers). Exposed on host port **5433** to avoid conflicts with a local Postgres on the standard port 5432.
+  </Card>
+  <Card title="MinIO" icon="server">
+    S3-compatible object storage for sealed differential storage layers. API on port **9000**, web console on port **9001**.
+  </Card>
+</CardGroup>
+
+```yaml
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: openduck
+      POSTGRES_PASSWORD: openduck
+      POSTGRES_DB: openduck_meta
+    ports:
+      - "5433:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U openduck -d openduck_meta"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  minio:
+    image: minio/minio:latest
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: minio
+      MINIO_ROOT_PASSWORD: minio_minio_minio
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    volumes:
+      - miniodata:/data
+
+volumes:
+  pgdata: {}
+  miniodata: {}
+```
+
+After the containers start, connect to Postgres at:
+
+```
+postgres://openduck:openduck@localhost:5433/openduck_meta
+```
+
+And browse the MinIO console at `http://localhost:9001` (credentials: `minio` / `minio_minio_minio`).
+
+<Note>
+  Postgres uses port **5433** on the host side so it does not clash with an existing Postgres instance on 5432. The Postgres healthcheck polls `pg_isready` every 5 seconds, retrying up to 5 times before marking the service unhealthy.
+</Note>
+
+## Full stack: docker-compose.full.yml
+
+Builds and runs gateway, worker, and FUSE containers from the Dockerfile alongside Postgres and MinIO:
+
+```bash
+docker compose -f docker/docker-compose.full.yml up
+```
+
+### Services
+
+| Service | Port | Image | Notes |
+|---|---|---|---|
+| `postgres` | 5433 | `postgres:16-alpine` | Same as base compose |
+| `minio` | 9000, 9001 | `minio/minio:latest` | Same as base compose |
+| `worker` | 9898 | Built from `Dockerfile --target worker` | Waits for Postgres health check |
+| `gateway` | 7878 | Built from `Dockerfile --target gateway` | Depends on `worker` |
+| `fuse-worker` | — | Built from `Dockerfile --target fuse` | Optional, `--profile fuse` only |
+
+Once running, connect from Python:
+
+```python
+import openduck
+
+con = openduck.connect("mydb", token="demo", endpoint="http://localhost:7878")
+con.sql("SELECT 1").show()
+```
+
+### Environment variables
+
+Set these before running the full stack, or export them in a `.env` file:
+
+| Variable | Example value | Description |
+|---|---|---|
+| `OPENDUCK_TOKEN` | `demo` | Access token shared by gateway and worker |
+| `OPENDUCK_WORKER_ADDRS` | `http://worker:9898` | Worker addresses the gateway routes to |
+| `DATABASE_URL` | `postgres://openduck:openduck@postgres/openduck_meta` | Postgres URL for FUSE worker and metadata |
+
+The FUSE worker also requires `DATABASE_URL` and uses `--privileged` to access `/dev/fuse`:
+
+```bash
+# Start with FUSE worker
+docker compose -f docker/docker-compose.full.yml --profile fuse up
+```
+
+<Warning>
+  The `fuse-worker` service runs with `privileged: true` so it can mount FUSE filesystems inside the container. Only use it on trusted hosts.
+</Warning>
+
+## Dockerfile targets
+
+The Dockerfile is a multi-stage build producing three separate images from the same Rust source:
+
+<Tabs>
+  <Tab title="gateway">
+    Runs `openduck gateway`. Exposes port 7878. Reads worker addresses from `OPENDUCK_WORKER_ADDRS`.
+
+    ```bash
+    docker build --target gateway -t openduck:gateway .
+    ```
+
+    Default environment:
+    ```
+    OPENDUCK_TOKEN=""
+    OPENDUCK_WORKER_ADDRS="http://worker:9898"
+    ```
+  </Tab>
+  <Tab title="worker">
+    Runs `openduck worker`. Exposes port 9898.
+
+    ```bash
+    docker build --target worker -t openduck:worker .
+    ```
+
+    Default environment:
+    ```
+    OPENDUCK_TOKEN=""
+    ```
+  </Tab>
+  <Tab title="fuse">
+    Runs `openduck-fuse`. Includes `fuse3` and `libfuse3-3` in the image. Reads `DATABASE_URL`.
+
+    ```bash
+    docker build --target fuse -t openduck:fuse .
+    ```
+
+    Default environment:
+    ```
+    DATABASE_URL=""
+    ```
+  </Tab>
+</Tabs>
+
+The builder stage uses `rust:1.82-bookworm` and strips the final binaries before copying them to the slim runtime images.
+
+## Development stack script
+
+The `examples/dev_stack.sh` script automates the full local setup without Docker images for the Rust binaries:
+
+```bash
+bash examples/dev_stack.sh
+```
+
+It starts Docker services, runs database migrations, builds the workspace, then starts the worker and gateway processes in the background. Press `Ctrl-C` to stop the Rust processes. Docker containers keep running until you stop them manually:
+
+```bash
+docker compose -f docker/docker-compose.yml down
+```
+
+## Volume mounts
+
+| Volume | Service | Mount path | Contents |
+|---|---|---|---|
+| `pgdata` | postgres | `/var/lib/postgresql/data` | Postgres data directory |
+| `miniodata` | minio | `/data` | Object storage blobs |
+| `fusedata` | fuse-worker | `/var/openduck` | FUSE data dir and mountpoint |

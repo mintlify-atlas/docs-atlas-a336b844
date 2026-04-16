@@ -1,0 +1,104 @@
+---
+title: "OpenDuck: open-source distributed DuckDB"
+description: "OpenDuck reimplements MotherDuck's architecture — differential storage, hybrid execution, and remote attach — as an open-source system on gRPC and Arrow IPC."
+---
+
+OpenDuck is an open-source distributed DuckDB system that brings three capabilities to any DuckDB deployment: **differential storage** that persists data as append-only immutable layers with snapshot isolation, **hybrid (dual) execution** that splits a single SQL query transparently across a local machine and remote workers, and a **DuckDB-native catalog** that makes remote tables first-class participants in joins, CTEs, and the query optimizer. The protocol is intentionally minimal — two gRPC RPCs defined in a single `.proto` file — so any service that accepts SQL and streams Arrow IPC batches is a compatible backend.
+
+```python
+import duckdb
+
+con = duckdb.connect(config={"allow_unsigned_extensions": "true"})
+con.execute("LOAD '/path/to/openduck.duckdb_extension';")
+con.execute("ATTACH 'openduck:mydb?endpoint=http://localhost:7878&token=xxx' AS cloud;")
+
+con.sql("SELECT * FROM cloud.users").show()                    # remote, transparent
+con.sql("SELECT * FROM local.t JOIN cloud.t2 ON ...").show()   # hybrid, one query
+```
+
+<CardGroup cols={2}>
+  <Card title="Quickstart" icon="rocket" href="/quickstart">
+    Build the backend, load the extension, and run your first query in minutes.
+  </Card>
+  <Card title="Architecture" icon="diagram-project" href="/architecture">
+    Learn how the gateway, workers, differential storage, and DuckDB extension fit together.
+  </Card>
+  <Card title="Differential storage" icon="layer-group" href="/concepts/differential-storage">
+    Append-only layers, sealed snapshots, and concurrent readers without locking.
+  </Card>
+  <Card title="Hybrid execution" icon="split" href="/concepts/hybrid-execution">
+    How a single SQL query is split across LOCAL and REMOTE operators at the gateway.
+  </Card>
+</CardGroup>
+
+## What OpenDuck does
+
+### Differential storage
+
+Data is persisted as immutable sealed layers stored in object storage, with metadata tracked in PostgreSQL. DuckDB sees a normal file; under the hood, OpenDuck resolves reads across the active tip and any sealed layers using an extent map. Writes go through a single serialized path; reads are concurrent and snapshot-consistent. This is the same architectural idea as MotherDuck's [differential storage](https://motherduck.com/blog/differential-storage-building-block-for-data-warehouse/), implemented as open source with Postgres and S3-compatible object storage.
+
+### Hybrid (dual) execution
+
+A single query can run partly on your machine and partly on a remote worker. The gateway splits the logical plan, labels each operator `LOCAL` or `REMOTE`, and inserts bridge operators at the boundaries. Only intermediate results cross the wire — remote scans stream Arrow IPC back to the local side, which completes the join or aggregation.
+
+```
+[LOCAL]  HashJoin(l.id = r.id)
+  [LOCAL]  Scan(products)          ← your laptop
+  [LOCAL]  Bridge(R→L)
+    [REMOTE] Scan(sales)           ← remote worker
+```
+
+### DuckDB-native catalog
+
+The extension implements DuckDB's `StorageExtension` and `Catalog` interfaces. When you `ATTACH 'openduck:mydb'`, OpenDuck creates a full catalog chain — `OpenDuckCatalog` → `OpenDuckSchemaEntry` → `OpenDuckTableEntry`. Remote tables are discovered on demand by sending a zero-row probe query over gRPC and extracting the Arrow schema. Once cached, they participate in joins, CTEs, and subqueries exactly like local tables. The DuckDB optimizer sees them natively.
+
+### Open protocol
+
+The wire contract is two RPCs: `ExecuteFragment` to send SQL and stream back Arrow IPC batches, and `CancelExecution` to cancel a running query by ID. Any service implementing this interface is a compatible backend — run the included Rust gateway, replace it with your own, or plug in a different execution engine.
+
+## OpenDuck vs MotherDuck
+
+MotherDuck is a commercial cloud service. OpenDuck is an open-source project inspired by its published architecture.
+
+| | MotherDuck | OpenDuck |
+|---|---|---|
+| **What** | Managed cloud service | Self-hosted open-source |
+| **Attach scheme** | `md:` | `openduck:` / `od:` |
+| **Auth** | `motherduck_token` | `OPENDUCK_TOKEN` |
+| **Differential storage** | Proprietary | Open (Postgres metadata + object store) |
+| **Hybrid execution** | Proprietary planner | Open (gateway + plan splitting) |
+| **Protocol** | Private wire format | Open gRPC + Arrow IPC |
+| **Backend** | MotherDuck's cloud | Anything implementing `ExecutionService` |
+| **Extension** | Bundled in DuckDB | Separate loadable extension |
+
+OpenDuck is not wire-compatible with MotherDuck. It reimplements the same architectural ideas as an open protocol.
+
+## OpenDuck vs Arrow Flight SQL
+
+Arrow Flight SQL is a generic database protocol — "JDBC/ODBC over Arrow." OpenDuck is a DuckDB-specific system with a narrower scope but deeper integration.
+
+| | Arrow Flight SQL | OpenDuck |
+|---|---|---|
+| **Scope** | Any SQL database | DuckDB-specific |
+| **Integration** | Separate client driver | DuckDB `StorageExtension` + Catalog |
+| **Catalog** | Server-side (`GetTables`, etc.) | Extension-side (DuckDB catalog entries) |
+| **Execution** | Full query on server | Hybrid — split across local and remote |
+| **Protocol surface** | ~15 RPCs | 2 RPCs |
+| **Plan format** | SQL only | SQL (M2), structured plan IR (M3) |
+| **Optimizer** | Client-side, unaware | DuckDB optimizer sees remote tables natively |
+
+## OpenDuck vs DuckLake
+
+OpenDuck and DuckLake are complementary — they operate at different layers and are designed to be used together.
+
+DuckLake is a **lakehouse catalog**: it manages tables as Parquet files in object storage with transactional metadata in Postgres (or SQLite/DuckDB). It decides where data lives and how tables are organized.
+
+OpenDuck is a **storage and execution layer** for DuckDB's own compute engine. It provides differential storage with snapshot isolation, hybrid query execution, and transparent remote attach. When you want to query a DuckLake catalog running on a remote server, OpenDuck is the transport — a worker backed by DuckLake serves queries over gRPC, and clients attach via the openduck extension without knowing what the backend storage is.
+
+| | DuckLake | OpenDuck |
+|---|---|---|
+| **Layer** | Catalog (table → Parquet in S3) | Storage + execution (DuckDB file I/O, gRPC) |
+| **What it manages** | Table metadata, Parquet data files | DuckDB pages, layers, snapshots |
+| **Concurrency** | Parquet files are immutable | Snapshot isolation on `.duckdb` files |
+| **Remote access** | Not built-in | `ATTACH 'openduck:...'` + hybrid execution |
+| **Together** | DuckLake catalog on a remote worker → OpenDuck streams results to the client | |

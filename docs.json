@@ -1,122 +1,102 @@
 {
   "$schema": "https://mintlify.com/docs.json",
-  "theme": "mint",
-  "name": "Mint Starter Kit",
+  "name": "OpenDuck",
+  "theme": "luma",
   "colors": {
-    "primary": "#16A34A",
-    "light": "#07C983",
-    "dark": "#15803D"
+    "primary": "#f9953e",
+    "light": "#f0b490",
+    "dark": "#f4ecea"
   },
-  "favicon": "/favicon.svg",
+  "favicon": "https://media.brand.dev/1c255903-e75b-4c2a-ad85-e3f6557a85a9.png",
+  "logo": {
+    "light": "https://media.brand.dev/82864c0c-023c-4f8b-a165-881af68eb5d8.png",
+    "dark": "https://media.brand.dev/82864c0c-023c-4f8b-a165-881af68eb5d8.png"
+  },
+  "navbar": {
+    "primary": {
+      "type": "github",
+      "href": "https://github.com/CITGuru/openduck"
+    }
+  },
+  "footer": {
+    "socials": {
+      "github": "https://github.com/CITGuru/openduck"
+    }
+  },
   "navigation": {
     "tabs": [
       {
-        "tab": "Guides",
+        "tab": "Documentation",
         "groups": [
           {
-            "group": "Getting started",
+            "group": "Get Started",
             "pages": [
-              "index",
+              "introduction",
               "quickstart",
-              "development"
+              "architecture"
             ]
           },
           {
-            "group": "Customization",
+            "group": "Connecting",
             "pages": [
-              "essentials/settings",
-              "essentials/navigation"
+              "connecting/python",
+              "connecting/cli",
+              "connecting/rust",
+              "connecting/duckdb-sql"
             ]
           },
           {
-            "group": "Writing content",
+            "group": "Core Concepts",
             "pages": [
-              "essentials/markdown",
-              "essentials/code",
-              "essentials/images",
-              "essentials/reusable-snippets"
+              "concepts/differential-storage",
+              "concepts/hybrid-execution",
+              "concepts/catalog-extension",
+              "concepts/open-protocol"
             ]
           },
           {
-            "group": "AI tools",
+            "group": "Deployment",
             "pages": [
-              "ai-tools/cursor",
-              "ai-tools/claude-code",
-              "ai-tools/windsurf"
+              "deployment/building",
+              "deployment/server-modes",
+              "deployment/docker",
+              "deployment/configuration"
+            ]
+          },
+          {
+            "group": "Operations",
+            "pages": [
+              "operations/snapshots",
+              "operations/garbage-collection",
+              "operations/monitoring",
+              "operations/ducklake-integration"
             ]
           }
         ]
       },
       {
-        "tab": "API reference",
+        "tab": "Reference",
         "groups": [
           {
-            "group": "API documentation",
+            "group": "CLI Reference",
             "pages": [
-              "api-reference/introduction"
+              "reference/cli/serve",
+              "reference/cli/gateway",
+              "reference/cli/worker",
+              "reference/cli/query-cancel-status",
+              "reference/cli/snapshot-gc"
             ]
           },
           {
-            "group": "Endpoint examples",
+            "group": "Protocol & API",
             "pages": [
-              "api-reference/endpoint/get",
-              "api-reference/endpoint/create",
-              "api-reference/endpoint/delete",
-              "api-reference/endpoint/webhook"
+              "reference/protocol",
+              "reference/python-sdk",
+              "reference/environment-variables"
             ]
           }
         ]
       }
-    ],
-    "global": {
-      "anchors": [
-        {
-          "anchor": "Documentation",
-          "href": "https://mintlify.com/docs",
-          "icon": "book-open-cover"
-        },
-        {
-          "anchor": "Blog",
-          "href": "https://mintlify.com/blog",
-          "icon": "newspaper"
-        }
-      ]
-    }
-  },
-  "logo": {
-    "light": "/logo/light.svg",
-    "dark": "/logo/dark.svg"
-  },
-  "navbar": {
-    "links": [
-      {
-        "label": "Support",
-        "href": "mailto:hi@mintlify.com"
-      }
-    ],
-    "primary": {
-      "type": "button",
-      "label": "Dashboard",
-      "href": "https://dashboard.mintlify.com"
-    }
-  },
-  "contextual": {
-    "options": [
-     "copy",
-     "view",
-     "chatgpt",
-     "claude",
-     "perplexity",
-     "mcp",
-     "cursor",
-     "vscode"
-   ]
-  },
-  "footer": {
-    "socials": {
-      "x": "https://x.com/mintlify",
-      "github": "https://github.com/mintlify",
-      "linkedin": "https://linkedin.com/company/mintlify"
-    }
+    ]
   }
 }

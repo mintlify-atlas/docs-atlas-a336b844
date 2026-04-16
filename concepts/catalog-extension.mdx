@@ -1,0 +1,214 @@
+---
+title: "DuckDB catalog extension for remote tables"
+description: "How OpenDuck's C++ extension implements DuckDB's StorageExtension and Catalog interfaces so remote tables join, aggregate, and plan like local ones."
+---
+
+OpenDuck hooks into DuckDB at the deepest available integration point: the `StorageExtension` and `Catalog` APIs. When you run `ATTACH 'openduck:mydb' AS cloud`, DuckDB does not see a foreign data wrapper or a linked server — it sees a real attached database with a real catalog. Tables in `cloud` participate in query planning, JOINs with local tables, CTEs, and the optimizer exactly like tables in any other attached DuckDB file. The difference is that when DuckDB asks for rows, the scan function issues a gRPC call and streams Arrow IPC batches back.
+
+## Extension registration
+
+The extension registers two storage extension instances — one for the `openduck:` scheme and one for the `od:` alias — plus a custom `OpenDuckFileSystem` and a secret type for server-side differential storage credentials:
+
+```cpp
+static void LoadInternal(ExtensionLoader &loader) {
+    auto &config = DBConfig::GetConfig(loader.GetDatabaseInstance());
+
+    auto se1 = make_shared_ptr<OpenDuckStorageExtension>();
+    StorageExtension::Register(config, "openduck", std::move(se1));
+
+    auto se2 = make_shared_ptr<OpenDuckStorageExtension>();
+    StorageExtension::Register(config, "od", std::move(se2));
+
+    // ...secret type and table functions registered here
+}
+```
+
+Both schemes are fully equivalent. `ATTACH 'openduck:mydb' AS cloud` and `ATTACH 'od:mydb' AS cloud` produce identical behavior.
+
+## ATTACH URI format
+
+The URI passed to `ATTACH` is parsed by `ResolveAttachConfig`:
+
+```
+openduck:<database>[?endpoint=<url>&token=<token>]
+od:<database>[?endpoint=<url>&token=<token>]
+```
+
+<CardGroup cols={2}>
+  <Card title="database" icon="database">
+    The logical database name on the OpenDuck server. Defaults to `"default"` if omitted.
+  </Card>
+  <Card title="endpoint" icon="globe">
+    gRPC endpoint of the gateway. Falls back to `OPENDUCK_ENDPOINT` env var, then `http://127.0.0.1:7878`.
+  </Card>
+  <Card title="token" icon="key">
+    Bearer token for authentication. Falls back to `OPENDUCK_TOKEN` env var. Required when the server has `OPENDUCK_TOKEN` set.
+  </Card>
+  <Card title="alias" icon="tag">
+    The `AS alias` in the ATTACH statement. Used to look up the config for subsequent `openduck_query(alias, sql)` calls.
+  </Card>
+</CardGroup>
+
+```sql
+-- Explicit endpoint and token
+ATTACH 'openduck:mydb?endpoint=http://gateway:7878&token=secret' AS cloud;
+
+-- Token from environment, endpoint from environment
+ATTACH 'od:mydb' AS cloud;
+
+-- Query a specific table
+SELECT * FROM cloud.users LIMIT 10;
+```
+
+## `OpenDuckStorageExtension`
+
+`OpenDuckStorageExtension` implements the two function pointers DuckDB requires from a storage extension:
+
+```cpp
+class OpenDuckStorageExtension : public StorageExtension {
+public:
+    OpenDuckStorageExtension() {
+        attach = OpenDuckAttach;
+        create_transaction_manager = OpenDuckCreateTransactionManager;
+    }
+    // ...
+};
+```
+
+`OpenDuckAttach` parses the URI, stores the resolved `AttachConfig` keyed by the alias, and returns a new `OpenDuckCatalog`. `OpenDuckCreateTransactionManager` creates the paired `OpenDuckTransactionManager`.
+
+## `OpenDuckCatalog`
+
+`OpenDuckCatalog` extends DuckDB's `Catalog` base class. It holds the `AttachConfig` (endpoint, token, database name) and lazily creates a `GrpcClient` on first use:
+
+```cpp
+GrpcClient &OpenDuckCatalog::GetClient() {
+    if (!client_) {
+        client_ = std::make_unique<GrpcClient>(config_.endpoint);
+    }
+    return *client_;
+}
+```
+
+`Initialize` creates a single `OpenDuckSchemaEntry` named `main` (DuckDB's default schema). Schema lookups for `DEFAULT_SCHEMA` or `"main"` return this entry; any other name throws a `CatalogException`.
+
+<Note>
+  `CREATE SCHEMA`, `CREATE TABLE`, `INSERT`, `UPDATE`, and `DELETE` are all rejected on OpenDuck catalogs with `NotImplementedException`. Remote databases are read-only from the DuckDB client's perspective.
+</Note>
+
+## `OpenDuckSchemaEntry`
+
+`OpenDuckSchemaEntry` is the schema-level catalog entry. Its two most important methods are `LookupEntry` and `Scan`.
+
+**`LookupEntry`** is called whenever DuckDB resolves a table reference like `cloud.users`:
+
+```cpp
+optional_ptr<CatalogEntry> OpenDuckSchemaEntry::LookupEntry(
+        CatalogTransaction transaction, const EntryLookupInfo &lookup_info) {
+    // Only TABLE_ENTRY lookups are handled.
+    auto table_name = lookup_info.GetEntryName();
+
+    // Return cached entry if we've seen this table before.
+    auto it = cached_tables_.find(table_name);
+    if (it != cached_tables_.end()) {
+        return it->second.get();
+    }
+
+    // Probe the remote server with a zero-row query to get the schema.
+    auto sql = "SELECT * FROM " + table_name + " LIMIT 0";
+    auto stream = client.ExecuteSQL(sql, config.database, config.token);
+    auto first_ipc = stream->Next();
+    auto schema_info = ExtractSchema(*first_ipc);
+
+    // Build a CreateTableInfo with the Arrow-derived column types.
+    auto info = make_uniq<CreateTableInfo>();
+    // ... populate columns from schema_info
+    auto table_entry = make_uniq<OpenDuckTableEntry>(catalog, *this, *info, config);
+    cached_tables_[table_name] = std::move(table_entry);
+    return cached_tables_[table_name].get();
+}
+```
+
+The schema is fetched once and cached in `cached_tables_`. Subsequent references to the same table reuse the cached entry without any network call.
+
+**`Scan`** enumerates all tables by querying `information_schema.tables` on the remote server, then calls `LookupEntry` for each table name to populate and cache entries.
+
+## `OpenDuckTableEntry`
+
+`OpenDuckTableEntry` extends DuckDB's `TableCatalogEntry`. Its key method is `GetScanFunction`, which is called by the physical planner when it needs to execute a scan:
+
+```cpp
+TableFunction OpenDuckTableEntry::GetScanFunction(
+        ClientContext &context, unique_ptr<FunctionData> &bind_data) {
+    auto data = make_uniq<OpenDuckTableScanBindData>();
+    data->endpoint = config_.endpoint;
+    data->token    = config_.token;
+    data->database = config_.database;
+    data->table_name = name;
+    bind_data = std::move(data);
+
+    TableFunction scan("openduck_table_scan", {}, OpenDuckTableScanFunc, nullptr);
+    scan.init_global = OpenDuckTableScanInitGlobal;
+    return scan;
+}
+```
+
+The returned `TableFunction` is a standard DuckDB table function. Its `init_global` opens a gRPC stream (`SELECT * FROM <table_name>`), and its execute function drains Arrow IPC batches from the stream one at a time, copying each `RecordBatch` into a DuckDB `DataChunk`.
+
+## Arrow IPC result streaming
+
+The scan pipeline in `OpenDuckTableScanGlobalState` uses a double-buffer pattern:
+
+```cpp
+struct OpenDuckTableScanGlobalState : public GlobalTableFunctionState {
+    std::unique_ptr<GrpcClient> client;
+    std::unique_ptr<GrpcStream> stream;
+    std::deque<std::shared_ptr<arrow::RecordBatch>> pending_batches;
+    std::string execution_id;
+    bool done = false;
+    std::mutex lock;
+};
+```
+
+The `stream->Next()` call blocks until the next `ExecuteFragmentChunk` message arrives. If it contains an `ArrowIpcBatch`, `ReadAllIpcBatches` decodes the IPC stream payload into one or more `arrow::RecordBatch` objects and enqueues them in `pending_batches`. The execute function pops one batch at a time and uses `CopyBatchToDataChunk` to convert it into the DuckDB `DataChunk` format. This keeps memory bounded regardless of total result set size.
+
+## Query resolution flow
+
+<Steps>
+  <Step title="ATTACH">
+    `ATTACH 'openduck:mydb' AS cloud` triggers `OpenDuckAttach`, which creates an `OpenDuckCatalog` and registers it under the alias `cloud`.
+  </Step>
+  <Step title="Table reference">
+    When DuckDB's binder encounters `cloud.users`, it calls `OpenDuckCatalog::LookupSchema` to get `main_schema_`, then `OpenDuckSchemaEntry::LookupEntry` to resolve `users`.
+  </Step>
+  <Step title="Schema fetch">
+    `LookupEntry` sends `SELECT * FROM users LIMIT 0` over gRPC. The Arrow IPC response carries the schema (field names and types). `ExtractSchema` converts this into DuckDB `LogicalType` values and column names.
+  </Step>
+  <Step title="Catalog entry cached">
+    An `OpenDuckTableEntry` is created with the resolved schema and cached for the lifetime of the attached database. The DuckDB optimizer now knows the table's column types and can plan accordingly.
+  </Step>
+  <Step title="Physical planning">
+    When the physical planner materializes a scan of `cloud.users`, it calls `GetScanFunction`. The returned `openduck_table_scan` table function is inserted into the physical plan like any other scan operator.
+  </Step>
+  <Step title="Execution">
+    `OpenDuckTableScanInitGlobal` opens a gRPC stream (`SELECT * FROM users`). `OpenDuckTableScanFunc` drains batches into DuckDB `DataChunk`s, feeding the rest of the plan as a normal tuple stream.
+  </Step>
+</Steps>
+
+## Additional table functions
+
+The extension also registers two standalone table functions for direct remote queries without requiring `ATTACH`:
+
+```sql
+-- Direct: endpoint and token provided inline
+SELECT * FROM openduck_remote('http://localhost:7878', 'my-token', 'SELECT 1 AS x');
+
+-- Via alias: uses the config stored by a prior ATTACH
+SELECT * FROM openduck_query('cloud', 'SELECT * FROM users WHERE active = true');
+```
+
+`openduck_query` looks up the `AttachConfig` stored under the alias by the ATTACH call, so the token and endpoint are not repeated in every query.
+
+## Transaction model
+
+`OpenDuckTransactionManager` and `OpenDuckTransaction` provide the minimal transaction wiring DuckDB requires. Commit and rollback are no-ops — remote databases are read-only from the client perspective. This keeps the implementation simple while satisfying DuckDB's internal transaction machinery.

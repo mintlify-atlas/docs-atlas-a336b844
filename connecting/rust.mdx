@@ -1,0 +1,246 @@
+---
+title: "Connect to OpenDuck from Rust"
+description: "Use the duckdb crate to load the openduck extension, attach a remote database, run prepared statements, stream Arrow batches, or call the gRPC gateway directly."
+---
+
+Rust programs connect to OpenDuck through the [`duckdb` crate](https://crates.io/crates/duckdb), exactly as they would for local DuckDB. You open an in-memory connection, enable unsigned extensions, load the openduck extension binary, and attach the remote database. After that, all SQL — including hybrid joins between local and remote tables — works through the standard `Connection` API. For lower-level access, the `exec-proto` crate exposes the raw gRPC client.
+
+## Add the dependency
+
+```toml
+[dependencies]
+duckdb = "1"
+```
+
+The openduck extension itself is a loadable `.duckdb_extension` binary built separately. See [Building](/deployment/building) for instructions.
+
+## Connect with LOAD and ATTACH
+
+<Steps>
+  <Step title="Open an in-memory DuckDB connection">
+    ```rust
+    use duckdb::Connection;
+
+    let conn = Connection::open_in_memory()?;
+    ```
+  </Step>
+  <Step title="Load the extension and attach the remote database">
+    ```rust
+    conn.execute_batch(r"
+        SET allow_unsigned_extensions = true;
+        LOAD 'extensions/openduck/build/release/extension/openduck/openduck.duckdb_extension';
+        ATTACH 'openduck:mydb?endpoint=http://localhost:7878&token=xxx' AS cloud;
+    ")?;
+    ```
+
+    <Warning>
+      `SET allow_unsigned_extensions = true` must come before `LOAD`. Once the extension is published to the DuckDB extension repository, this step will not be required.
+    </Warning>
+  </Step>
+  <Step title="Query remote tables">
+    ```rust
+    let mut stmt = conn.prepare("SELECT * FROM cloud.users LIMIT 10")?;
+    ```
+  </Step>
+</Steps>
+
+## Querying with `prepare()` and iteration
+
+Use `prepare()` and `query_map()` to iterate over result rows. The closure receives a `Row` and maps column indices to Rust types.
+
+```rust
+use duckdb::Connection;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let conn = Connection::open_in_memory()?;
+
+    conn.execute_batch(r"
+        CREATE TABLE demo_users (id INTEGER, name VARCHAR, active BOOLEAN);
+        INSERT INTO demo_users VALUES (1, 'Alice', true), (2, 'Bob', false), (3, 'Carol', true);
+    ")?;
+
+    let mut stmt = conn.prepare("SELECT id, name FROM demo_users WHERE active = true")?;
+    let rows = stmt.query_map([], |row| {
+        Ok((row.get::<_, i32>(0)?, row.get::<_, String>(1)?))
+    })?;
+
+    for row in rows {
+        let (id, name) = row?;
+        println!("id={id}, name={name}");
+    }
+
+    Ok(())
+}
+```
+
+## Parameterized queries
+
+Pass positional parameters as a tuple or array.
+
+```rust
+let mut stmt = conn.prepare("SELECT id, name FROM demo_users WHERE id > ?")?;
+let rows = stmt.query_map([1], |row| {
+    Ok((row.get::<_, i32>(0)?, row.get::<_, String>(1)?))
+})?;
+for row in rows {
+    let (id, name) = row?;
+    println!("id={id}, name={name}");
+}
+```
+
+## Aggregation
+
+```rust
+conn.execute_batch(r"
+    CREATE TABLE demo_sales (product VARCHAR, quantity INTEGER, revenue DOUBLE);
+    INSERT INTO demo_sales VALUES
+        ('Widget', 10, 99.90), ('Widget', 5, 49.95),
+        ('Gadget', 3, 149.70), ('Gadget', 7, 349.30),
+        ('Doohickey', 1, 9.99);
+")?;
+
+let mut stmt = conn.prepare(
+    r"SELECT product, SUM(quantity) AS total_qty, SUM(revenue) AS total_rev
+      FROM demo_sales GROUP BY product ORDER BY total_rev DESC",
+)?;
+let rows = stmt.query_map([], |row| {
+    Ok((
+        row.get::<_, String>(0)?,
+        row.get::<_, i64>(1)?,
+        row.get::<_, f64>(2)?,
+    ))
+})?;
+for row in rows {
+    let (product, qty, rev) = row?;
+    println!("{product}: {qty} units, ${rev:.2}");
+}
+```
+
+## Streaming Arrow batches
+
+Use `query_arrow()` to receive results as Arrow `RecordBatch` values instead of row-by-row iteration.
+
+```rust
+let mut stmt = conn.prepare("SELECT * FROM demo_sales")?;
+let arrow_batches = stmt.query_arrow([])?;
+for batch in arrow_batches {
+    println!(
+        "Arrow batch: {} columns, {} rows",
+        batch.num_columns(),
+        batch.num_rows()
+    );
+}
+```
+
+## Transactions
+
+```rust
+{
+    let tx = conn.transaction()?;
+    tx.execute("INSERT INTO demo_users VALUES (4, 'Dave', true)", [])?;
+    tx.execute("INSERT INTO demo_users VALUES (5, 'Eve', true)", [])?;
+    tx.commit()?;
+}
+let count: i64 = conn.query_row("SELECT count(*) FROM demo_users", [], |r| r.get(0))?;
+println!("Users after transaction: {count}");
+```
+
+## Hybrid local and remote queries
+
+Attach both a local dataset and the remote OpenDuck database in the same connection, then JOIN across them.
+
+```rust
+conn.execute_batch(r"
+    SET allow_unsigned_extensions = true;
+    LOAD 'extensions/openduck/build/release/extension/openduck/openduck.duckdb_extension';
+    ATTACH 'openduck:warehouse?endpoint=http://localhost:7878&token=xxx' AS cloud;
+")?;
+
+// Create local data
+conn.execute_batch(r"
+    CREATE TABLE local_products (id INTEGER, name VARCHAR);
+    INSERT INTO local_products VALUES (1, 'Widget'), (2, 'Gadget'), (3, 'Doohickey');
+")?;
+
+// Join local table with remote table
+let mut stmt = conn.prepare(r"
+    SELECT p.name, COUNT(*) AS orders, SUM(o.amount) AS revenue
+    FROM local_products p
+    JOIN cloud.orders o ON p.id = o.product_id
+    GROUP BY p.name
+    ORDER BY revenue DESC
+")?;
+```
+
+## Multiple remote databases
+
+```rust
+conn.execute_batch(r"
+    ATTACH 'openduck:production?token=prod-tok' AS prod;
+    ATTACH 'openduck:staging?token=stg-tok&endpoint=http://staging:7878' AS stg;
+")?;
+
+// Compare row counts across environments
+let mut stmt = conn.prepare(r"
+    SELECT 'prod' AS env, count(*) FROM prod.users
+    UNION ALL
+    SELECT 'stg', count(*) FROM stg.users
+")?;
+```
+
+## Raw gRPC client
+
+For direct access to the OpenDuck protocol, use the `ExecutionServiceClient` from the `exec-proto` crate. This bypasses DuckDB entirely and lets you send SQL fragments and receive Arrow IPC batches directly from the gateway.
+
+```rust
+use exec_proto::openduck::v1::execution_service_client::ExecutionServiceClient;
+use exec_proto::openduck::v1::ExecuteFragmentRequest;
+use exec_proto::openduck::v1::execute_fragment_chunk::Payload;
+use tonic::Request;
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let token = std::env::var("OPENDUCK_TOKEN").unwrap_or_else(|_| "demo".into());
+
+    let mut client = ExecutionServiceClient::connect("http://127.0.0.1:17878").await?;
+
+    let sql = "SELECT i AS id, i * 10 AS value FROM range(5) t(i)";
+
+    let request = ExecuteFragmentRequest {
+        plan: sql.as_bytes().to_vec(),
+        access_token: token,
+        execution_id: "example-1".into(),
+        ..Default::default()
+    };
+
+    let mut stream = client
+        .execute_fragment(Request::new(request))
+        .await?
+        .into_inner();
+
+    let mut batch_count = 0;
+    while let Some(chunk) = tokio_stream::StreamExt::next(&mut stream).await {
+        let chunk = chunk?;
+        match chunk.payload {
+            Some(Payload::ArrowBatch(batch)) => {
+                batch_count += 1;
+                println!(
+                    "Arrow batch #{batch_count}: {} bytes IPC payload",
+                    batch.ipc_stream_payload.len()
+                );
+            }
+            Some(Payload::Finished(true)) => {
+                println!("Stream finished.");
+            }
+            _ => {}
+        }
+    }
+
+    println!("Received {batch_count} Arrow batch(es).");
+    Ok(())
+}
+```
+
+<Info>
+  The gRPC client requires the `exec-proto` and `tonic` crates. Add them to `Cargo.toml` alongside `duckdb` if you need direct protocol access. Run the example with `OPENDUCK_TOKEN=demo cargo run --example grpc_roundtrip`.
+</Info>

@@ -1,0 +1,115 @@
+{
+  "projectType": "data-platform",
+  "projectName": "OpenDuck",
+  "projectDescription": "An open-source distributed DuckDB system with differential storage, hybrid (dual) execution, and transparent remote database attach via an open gRPC + Arrow IPC protocol.",
+  "theme": "luma",
+  "primaryColor": "#f9953e",
+  "lightColor": "#f0b490",
+  "darkColor": "#f4ecea",
+  "navigation": {
+    "tabs": [
+      {
+        "tab": "Documentation",
+        "groups": [
+          {
+            "group": "Get Started",
+            "pages": [
+              "introduction",
+              "quickstart",
+              "architecture"
+            ]
+          },
+          {
+            "group": "Connecting",
+            "pages": [
+              "connecting/python",
+              "connecting/cli",
+              "connecting/rust",
+              "connecting/duckdb-sql"
+            ]
+          },
+          {
+            "group": "Core Concepts",
+            "pages": [
+              "concepts/differential-storage",
+              "concepts/hybrid-execution",
+              "concepts/catalog-extension",
+              "concepts/open-protocol"
+            ]
+          },
+          {
+            "group": "Deployment",
+            "pages": [
+              "deployment/building",
+              "deployment/server-modes",
+              "deployment/docker",
+              "deployment/configuration"
+            ]
+          },
+          {
+            "group": "Operations",
+            "pages": [
+              "operations/snapshots",
+              "operations/garbage-collection",
+              "operations/monitoring",
+              "operations/ducklake-integration"
+            ]
+          }
+        ]
+      },
+      {
+        "tab": "Reference",
+        "groups": [
+          {
+            "group": "CLI Reference",
+            "pages": [
+              "reference/cli/serve",
+              "reference/cli/gateway",
+              "reference/cli/worker",
+              "reference/cli/query-cancel-status",
+              "reference/cli/snapshot-gc"
+            ]
+          },
+          {
+            "group": "Protocol & API",
+            "pages": [
+              "reference/protocol",
+              "reference/python-sdk",
+              "reference/environment-variables"
+            ]
+          }
+        ]
+      }
+    ]
+  },
+  "keyFeatures": [
+    "Differential storage: append-only immutable layers with PostgreSQL metadata and snapshot isolation",
+    "Hybrid (dual) execution: single query split transparently across local DuckDB and remote workers",
+    "DuckDB-native catalog: remote tables participate in JOINs, CTEs, and the optimizer like local tables",
+    "Open gRPC + Arrow IPC protocol with only 2 RPCs — any compatible backend can serve queries",
+    "Database-affinity worker routing with heartbeat-based health checking",
+    "Transparent ATTACH via openduck: or od: URI scheme",
+    "Python SDK with auto-detected extension loading",
+    "FUSE and in-process storage modes for differential layers",
+    "DuckLake integration for lakehouse catalog backends"
+  ],
+  "publicApiSurface": [
+    "openduck serve — start gateway + worker in a single process",
+    "openduck gateway — start gateway only, connecting to external workers",
+    "openduck worker — start a worker node",
+    "openduck query <sql> — send SQL to a running gateway",
+    "openduck cancel <execution_id> — cancel an in-flight execution",
+    "openduck status — health-check the gateway",
+    "openduck snapshot seal — seal current data into an immutable snapshot",
+    "openduck snapshot list — list snapshots for a database",
+    "openduck gc — garbage-collect unreferenced layers",
+    "ATTACH 'openduck:<db>?endpoint=<url>&token=<tok>' AS <alias> — DuckDB SQL attach",
+    "openduck.connect(database, token, endpoint, ...) — Python SDK entry point",
+    "OpenDuckConnection.sql(query) — run SQL on the remote database",
+    "OpenDuckConnection.execute(query) — execute a statement",
+    "ExecutionService.ExecuteFragment — gRPC RPC to execute a query fragment",
+    "ExecutionService.CancelExecution — gRPC RPC to cancel an execution",
+    "ExecutionService.RegisterWorker — gRPC RPC for worker self-registration",
+    "ExecutionService.Heartbeat — gRPC RPC for worker liveness"
+  ]
+}

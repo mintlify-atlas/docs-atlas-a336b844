@@ -1,0 +1,163 @@
+---
+title: "openduck worker — run a worker process"
+description: "Start a standalone DuckDB worker that serves Arrow IPC query fragments and optionally self-registers with a gateway using exponential-backoff retries."
+---
+
+`openduck worker` starts just the compute tier — an embedded DuckDB instance that accepts Arrow IPC fragment requests over gRPC. Run worker-only mode when you want to scale compute independently of the gateway, pin specific databases to specific hosts, or deploy workers in a different security zone from the public-facing gateway. A worker can self-register with a running gateway at startup using the `--gateway` flag, eliminating the need for static configuration on the gateway side.
+
+<Note>
+  Top-level flags (`--token`, `--verbose`, `--config`) must be placed **before** the `worker` subcommand on the command line. Flags specific to the worker (`--listen`, `--db`, `--storage`, etc.) are placed **after** it.
+</Note>
+
+## Usage
+
+```bash
+openduck [TOP-LEVEL FLAGS] worker [FLAGS]
+```
+
+## Worker flags
+
+### Connection
+
+<ParamField path="--listen" type="string" required={false} default="127.0.0.1:9898">
+  Address and port the worker binds to. The gateway must be able to reach this address. Change to `0.0.0.0:9898` when the worker runs on a separate host from the gateway.
+
+  Short form: `-l`
+</ParamField>
+
+<ParamField path="--db" type="string" required={false}>
+  Path to the DuckDB database file. Omit to use an in-memory database (all data is lost on exit). Required when `--storage` is `in-process`.
+
+  Short form: `-d`
+</ParamField>
+
+<ParamField path="--gateway" type="string" required={false}>
+  Gateway endpoint URL (e.g. `http://gateway:7878`). When provided, the worker calls the `RegisterWorker` RPC on the gateway at startup and sends periodic heartbeats to remain in the routing pool.
+</ParamField>
+
+### Storage
+
+<ParamField path="--storage" type="direct | fuse | in-process" required={false} default="direct">
+  Storage backend for the worker's DuckDB instance.
+
+  | Value | Description |
+  |---|---|
+  | `direct` | No differential storage. DuckDB accesses the file directly. |
+  | `fuse` | Differential storage via a FUSE mount (Linux only). Requires `openduck-fuse` to be running and `--mountpoint` to be set. |
+  | `in-process` | Differential storage via the in-process `StorageBackend` (cross-platform, experimental). Requires `--db`, `--postgres`, and `--data-dir`. |
+</ParamField>
+
+<ParamField path="--mountpoint" type="string" required={false}>
+  Filesystem path for the FUSE mountpoint. Required when `--storage fuse` is set; ignored otherwise.
+</ParamField>
+
+<ParamField path="--postgres" type="string" required={false}>
+  PostgreSQL connection URL for storing differential storage metadata (layers, snapshots, extent maps). Required for `--storage fuse` and `--storage in-process`.
+
+  Environment variable: `DATABASE_URL`
+</ParamField>
+
+<ParamField path="--data-dir" type="string" required={false}>
+  Directory on disk where sealed storage layer segment files are written and read. Required for `--storage fuse` and `--storage in-process`.
+</ParamField>
+
+<ParamField path="--ducklake-metadata" type="string" required={false}>
+  DuckLake metadata connection string (e.g. a PostgreSQL URL or a path to a local catalog file). When set, the worker attaches a DuckLake catalog at startup.
+</ParamField>
+
+<ParamField path="--ducklake-data" type="string" required={false}>
+  DuckLake data path — typically an object storage prefix such as `s3://bucket/prefix/`. Used together with `--ducklake-metadata`.
+</ParamField>
+
+## Self-registration and heartbeats
+
+When `--gateway` is provided, the worker runs a background task that handles registration and keepalive:
+
+<Steps>
+  <Step title="Wait, then connect">
+    The task waits an initial 500 ms before attempting to connect to the gateway, giving the worker's gRPC server time to fully start.
+  </Step>
+  <Step title="Register with exponential backoff">
+    The worker calls the `RegisterWorker` RPC. If the gateway is unreachable or the registration is rejected, the task retries with exponential backoff starting at 500 ms, capped at 30 seconds.
+  </Step>
+  <Step title="Send heartbeats every 30 seconds">
+    Once registered, the background task sends a `Heartbeat` RPC to the gateway every 30 seconds to renew the registration. The gateway evicts workers that miss enough heartbeats (TTL: 90 s, reaper interval: 30 s).
+  </Step>
+  <Step title="Re-register on missed acknowledgment">
+    If a heartbeat is not acknowledged, the worker restarts the registration loop from the beginning, again with exponential backoff.
+  </Step>
+</Steps>
+
+<Tip>
+  If the gateway restarts, the worker detects the missed heartbeat acknowledgment and re-registers automatically. You do not need to restart the worker.
+</Tip>
+
+## Examples
+
+### In-memory worker (development)
+
+```bash
+openduck worker --listen 127.0.0.1:9898
+```
+
+### Persistent DuckDB file
+
+```bash
+openduck worker --listen 127.0.0.1:9898 --db /data/analytics.duckdb
+```
+
+### Worker that self-registers with a gateway
+
+```bash
+openduck worker \
+  --listen 0.0.0.0:9898 \
+  --db /data/analytics.duckdb \
+  --gateway http://gateway.internal:7878
+```
+
+### In-process differential storage
+
+```bash
+openduck worker \
+  --listen 0.0.0.0:9898 \
+  --db analytics \
+  --storage in-process \
+  --postgres "postgres://user:pass@postgres:5432/openduck" \
+  --data-dir /var/openduck/layers \
+  --gateway http://gateway.internal:7878
+```
+
+### FUSE-backed differential storage (Linux)
+
+```bash
+# Start the FUSE daemon first
+openduck-fuse \
+  --postgres "postgres://user:pass@postgres:5432/openduck" \
+  --data-dir /var/openduck/layers \
+  --mountpoint /mnt/openduck
+
+# Start the worker
+openduck worker \
+  --listen 0.0.0.0:9898 \
+  --db analytics \
+  --storage fuse \
+  --mountpoint /mnt/openduck \
+  --gateway http://gateway.internal:7878
+```
+
+### Worker with a DuckLake catalog
+
+```bash
+openduck worker \
+  --listen 0.0.0.0:9898 \
+  --ducklake-metadata "postgres://user:pass@postgres:5432/ducklake" \
+  --ducklake-data "s3://my-bucket/ducklake/" \
+  --gateway http://gateway.internal:7878
+```
+
+## Example startup log
+
+```
+2024-01-15T12:00:00Z  INFO starting worker addr=0.0.0.0:9898 storage=Direct db="analytics.duckdb" duckdb="1.1.0"
+2024-01-15T12:00:01Z  INFO registered with gateway gateway="http://gateway.internal:7878" worker_id="a3f2..."
+```

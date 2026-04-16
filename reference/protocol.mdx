@@ -1,0 +1,284 @@
+---
+title: "OpenDuck gRPC protocol reference"
+description: "Reference for OpenDuck's gRPC ExecutionService: ExecuteFragment streams Arrow IPC, CancelExecution stops queries, RegisterWorker and Heartbeat manage workers."
+---
+
+OpenDuck's protocol is intentionally minimal — two core RPCs handle query execution, and two support worker lifecycle management. `ExecuteFragment` sends SQL to a worker and streams results back as Arrow IPC batches. `CancelExecution` stops a running query by ID. `RegisterWorker` lets workers announce themselves to the gateway with database affinity metadata. `Heartbeat` keeps those registrations alive. The full service definition lives in `proto/openduck/v1/execution.proto` and is compiled into the `exec-proto` crate via `tonic`.
+
+```protobuf execution.proto
+syntax = "proto3";
+
+package openduck.v1;
+
+service ExecutionService {
+  rpc ExecuteFragment(ExecuteFragmentRequest) returns (stream ExecuteFragmentChunk);
+  rpc CancelExecution(CancelRequest) returns (CancelReply);
+  rpc RegisterWorker(WorkerRegistration) returns (RegisterWorkerReply);
+  rpc Heartbeat(HeartbeatRequest) returns (HeartbeatReply);
+}
+```
+
+---
+
+## ExecuteFragment
+
+The primary execution RPC. The client sends a SQL fragment and the server responds with a server-side stream of `ExecuteFragmentChunk` messages. Each chunk carries either an Arrow IPC batch, an error string, or a finished sentinel.
+
+### Request: `ExecuteFragmentRequest`
+
+<ParamField body="plan" type="bytes" required>
+  The SQL query encoded as a UTF-8 byte string. In the current milestone (M2) this is raw SQL. In M3 it will be a structured plan IR with per-operator placement labels (`LOCAL` / `REMOTE`).
+</ParamField>
+
+<ParamField body="database" type="string">
+  Name of the database to query. The gateway uses this for affinity routing — workers that declare this database in their `WorkerRegistration` are preferred. Leave empty to route to any available worker.
+</ParamField>
+
+<ParamField body="snapshot_id" type="string">
+  Optional snapshot / consistency token for differential storage reads. When set, the worker reads from the immutable sealed layer identified by this ID rather than the live mutable layer.
+</ParamField>
+
+<ParamField body="access_token" type="string" required>
+  Bearer-style authentication token. Must match `OPENDUCK_TOKEN` on the gateway (constant-time comparison). When `OPENDUCK_TOKEN` is unset or empty, the gateway is in dev mode and accepts any token, including an empty string.
+</ParamField>
+
+<ParamField body="execution_id" type="string">
+  Client- or gateway-assigned execution ID used for cancel routing. If left empty, the gateway generates a UUID v4 and assigns it before forwarding the request to a worker.
+</ParamField>
+
+### Response stream: `ExecuteFragmentChunk`
+
+Each message in the stream carries exactly one of three payloads via `oneof`:
+
+<ResponseField name="arrow_batch" type="ArrowIpcBatch">
+  A result data chunk. Present on every message that carries rows.
+  <Expandable title="ArrowIpcBatch fields">
+    <ResponseField name="ipc_stream_payload" type="bytes">
+      A complete Arrow IPC stream segment. Decode with `arrow::ipc::reader::StreamReader`. Each payload may contain one or more `RecordBatch` objects.
+    </ResponseField>
+  </Expandable>
+</ResponseField>
+
+<ResponseField name="error" type="string">
+  A human-readable error message. When this field is set the stream terminates after this message. No `finished` message follows an error.
+</ResponseField>
+
+<ResponseField name="finished" type="bool">
+  Set to `true` on the final message of a successful stream. No data follows. Clients should treat receipt of this message as the signal to stop reading.
+</ResponseField>
+
+### Arrow IPC streaming format
+
+Results are streamed batch-by-batch in Arrow IPC stream format. Each `ipc_stream_payload` is a self-contained IPC stream segment — it begins with the Arrow schema and contains one or more `RecordBatch` records. Clients decode each payload independently using a standard Arrow IPC stream reader.
+
+```python
+import io
+import pyarrow as pa
+
+# chunk.arrow_batch.ipc_stream_payload is bytes
+reader = pa.ipc.open_stream(io.BytesIO(payload_bytes))
+for batch in reader:
+    print(batch.to_pandas())
+```
+
+```rust
+use arrow::ipc::reader::StreamReader;
+
+let cursor = std::io::Cursor::new(ipc_stream_payload);
+let reader = StreamReader::try_new(cursor, None)?;
+for batch in reader {
+    let batch = batch?;
+    // process RecordBatch
+}
+```
+
+### Implementing a compatible backend
+
+Any gRPC service that implements `ExecutionService` is compatible with the OpenDuck client and extension. The minimum viable implementation must:
+
+1. Accept `ExecuteFragmentRequest` with at least `plan` (UTF-8 SQL) and `access_token`.
+2. Execute the SQL against a DuckDB instance (or compatible engine).
+3. Stream results back as `ExecuteFragmentChunk` messages with `arrow_batch` payloads in Arrow IPC stream format.
+4. Send a final `ExecuteFragmentChunk` with `finished = true` when the query completes.
+5. Send a `ExecuteFragmentChunk` with `error = "..."` on failure, then close the stream.
+
+```rust
+// Minimal Rust skeleton using tonic
+#[tonic::async_trait]
+impl ExecutionService for MyBackend {
+    type ExecuteFragmentStream = /* ... */;
+
+    async fn execute_fragment(
+        &self,
+        request: Request<ExecuteFragmentRequest>,
+    ) -> Result<Response<Self::ExecuteFragmentStream>, Status> {
+        let req = request.into_inner();
+        validate_token(&req.access_token)?;
+        // execute req.plan as SQL, stream Arrow IPC back
+        todo!()
+    }
+
+    // Implement cancel_execution, register_worker, heartbeat as no-ops
+    // if you don't need worker management.
+}
+```
+
+---
+
+## CancelExecution
+
+Requests that a running execution be stopped. The gateway looks up the worker handling the given `execution_id` and forwards the cancel request to it. Returns `acknowledged = false` if the execution is not found (already complete or never started).
+
+### Request: `CancelRequest`
+
+<ParamField body="execution_id" type="string" required>
+  The ID of the execution to cancel. Must match the `execution_id` from the original `ExecuteFragmentRequest`, or the UUID the gateway generated when one was not provided.
+</ParamField>
+
+<ParamField body="access_token" type="string" required>
+  Access token. Validated against `OPENDUCK_TOKEN` with constant-time comparison, same as `ExecuteFragment`.
+</ParamField>
+
+### Response: `CancelReply`
+
+<ResponseField name="acknowledged" type="bool">
+  `true` if the gateway found the execution and forwarded the cancel to the worker. `false` if the execution ID was not found — either the query already finished, the ID is wrong, or the gateway was restarted.
+</ResponseField>
+
+```bash
+# Cancel via CLI
+openduck cancel <execution-id> \
+  --endpoint http://localhost:7878 \
+  --token your-token
+```
+
+---
+
+## RegisterWorker
+
+Workers call this RPC on startup to announce themselves to the gateway. The gateway adds the worker to its dynamic registry and routes `ExecuteFragment` requests to it based on database affinity. Workers with a matching database name in their `databases` list are preferred; otherwise the gateway uses round-robin across all registered workers.
+
+Workers that self-register should also send periodic `Heartbeat` RPCs every 30 seconds. The gateway evicts workers whose last heartbeat is older than 90 seconds.
+
+### Request: `WorkerRegistration`
+
+<ParamField body="worker_id" type="string">
+  Unique identifier for this worker instance. A UUID v4 is recommended. If empty, the gateway assigns one. Re-registering with the same `worker_id` replaces the existing entry.
+</ParamField>
+
+<ParamField body="endpoint" type="string" required>
+  The gRPC endpoint the gateway should use to reach this worker (e.g. `http://10.0.0.5:9898`). Required — registration fails with `INVALID_ARGUMENT` if empty.
+</ParamField>
+
+<ParamField body="databases" type="string[]">
+  List of database names this worker can serve. The gateway routes requests for a named database to workers that declare it here. An empty list means the worker accepts any database.
+</ParamField>
+
+<ParamField body="compute_context" type="string">
+  Opaque string identifying the worker's compute context (e.g. `region=us-east-1,instance=i-abc123`). Workers with the same `compute_context` are treated as interchangeable for routing. The hybrid planner uses this to determine which tables can be joined remotely without a bridge.
+</ParamField>
+
+<ParamField body="max_concurrency" type="uint32">
+  Maximum number of concurrent executions this worker accepts. `0` means unlimited. The gateway does not currently enforce this limit — it is advisory metadata for future scheduling.
+</ParamField>
+
+### Response: `RegisterWorkerReply`
+
+<ResponseField name="accepted" type="bool">
+  `true` if the gateway accepted the registration. `false` indicates the gateway rejected it (e.g. missing endpoint). The worker should not send heartbeats if `accepted` is `false`.
+</ResponseField>
+
+---
+
+## Heartbeat
+
+Workers send this RPC periodically to keep their registration alive. The gateway uses heartbeats to detect and evict stale workers. The recommended heartbeat interval is 30 seconds; the gateway evicts workers that miss more than three consecutive intervals (90-second TTL).
+
+### Request: `HeartbeatRequest`
+
+<ParamField body="worker_id" type="string" required>
+  The worker ID from the original `WorkerRegistration`. The gateway matches this to an entry in its registry and updates the `last_heartbeat` timestamp.
+</ParamField>
+
+### Response: `HeartbeatReply`
+
+<ResponseField name="acknowledged" type="bool">
+  `true` if the gateway found and updated the worker's heartbeat timestamp. `false` means the worker is not in the registry — it was evicted or the gateway restarted. Workers should re-register via `RegisterWorker` when they receive `acknowledged = false`.
+</ResponseField>
+
+---
+
+## Authentication
+
+The gateway validates every `ExecuteFragment` and `CancelExecution` request against `OPENDUCK_TOKEN` using constant-time byte comparison to prevent timing attacks.
+
+| `OPENDUCK_TOKEN` value | Behavior |
+|---|---|
+| Unset or empty | Dev mode — any `access_token` (including empty) is accepted |
+| Set to a non-empty string | `access_token` must match exactly (constant-time) |
+
+```rust
+// From crates/exec-gateway/src/lib.rs
+pub fn validate_token(request_token: &str) -> Result<(), Status> {
+    let expected = std::env::var("OPENDUCK_TOKEN").unwrap_or_default();
+    if expected.is_empty() {
+        return Ok(()); // dev mode
+    }
+    if constant_time_eq(request_token.as_bytes(), expected.as_bytes()) {
+        Ok(())
+    } else {
+        Err(Status::unauthenticated("invalid access_token"))
+    }
+}
+```
+
+<Warning>
+  `RegisterWorker` and `Heartbeat` do not validate `access_token`. Deploy the gateway inside a trusted network, or add a network-layer control in front of it in production.
+</Warning>
+
+---
+
+## Backpressure
+
+The gateway limits concurrent in-flight `ExecuteFragment` calls using a Tokio semaphore. The limit is read from `OPENDUCK_MAX_IN_FLIGHT` (default `64`). Requests that arrive when the semaphore is exhausted block until a permit becomes available — they are not rejected.
+
+```bash
+export OPENDUCK_MAX_IN_FLIGHT=128
+```
+
+---
+
+## Worker routing
+
+When a `ExecuteFragmentRequest` arrives, the gateway selects a worker using the following priority order:
+
+1. **Database-affinity match** — workers in the dynamic registry whose `databases` list contains the requested `database` field. Among matching workers, round-robin.
+2. **Registry round-robin** — if no affinity match, any worker in the dynamic registry, round-robin.
+3. **Static list round-robin** — if the dynamic registry is empty, fall back to the comma-separated addresses in `OPENDUCK_WORKER_ADDRS`.
+
+If no workers are available after all three steps, the gateway returns `FAILED_PRECONDITION`.
+
+---
+
+## Hybrid execution
+
+When `OPENDUCK_HYBRID=1`, the gateway inspects incoming SQL for `openduck_run('REMOTE', '...')` and `openduck_run('LOCAL', '...')` hints before forwarding. The gateway:
+
+1. Parses the hint to identify `LOCAL` vs `REMOTE` fragments.
+2. Rewrites the plan, inserting bridge operators at placement boundaries.
+3. Logs an annotated EXPLAIN at `TRACE` level.
+4. Forwards only the `REMOTE` fragment SQL to the worker. `LOCAL` fragments are rejected with `INVALID_ARGUMENT` — they must execute client-side.
+
+```sql
+-- Hybrid hint syntax
+SELECT l.*, openduck_run('REMOTE', 'SELECT id, revenue FROM sales') r
+FROM local_products l
+JOIN r ON l.id = r.product_id
+```
+
+```
+[LOCAL]  HashJoin(l.id = r.id)
+  [LOCAL]  Scan(local_products)
+  [LOCAL]  Bridge(R→L)
+    [REMOTE] Scan(sales)
+```

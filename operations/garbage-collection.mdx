@@ -1,0 +1,139 @@
+---
+title: "Garbage collect unreferenced storage layers"
+description: "Remove sealed storage layers with no snapshot references from disk and Postgres to reclaim space — use dry-run to preview candidates before deleting."
+---
+
+OpenDuck's differential storage model is append-only: every seal operation creates a new immutable layer and opens a fresh active one. Over time, older layers that are no longer referenced by any snapshot become dead weight. Garbage collection (GC) finds those orphaned layers, removes their segment files from disk, and deletes their metadata rows from Postgres — reclaiming both storage space and index overhead.
+
+## The `openduck gc` command
+
+```bash
+openduck gc \
+  --postgres "postgres://user:pass@localhost:5432/openduck" \
+  --db mydb \
+  --data-dir /var/lib/openduck/data
+```
+
+### Flags
+
+| Flag | Env var | Description |
+|------|---------|-------------|
+| `--postgres` | `DATABASE_URL` | Postgres connection string for the differential storage metadata |
+| `--db` | — | Database name to collect against |
+| `--data-dir` | — | Directory containing the layer segment files (used to delete physical files) |
+| `--dry-run` | — | List GC candidates without deleting anything |
+
+## Dry-run mode
+
+Add `--dry-run` to inspect what would be deleted before committing:
+
+```bash
+openduck gc \
+  --postgres "postgres://user:pass@localhost:5432/openduck" \
+  --db mydb \
+  --data-dir /var/lib/openduck/data \
+  --dry-run
+```
+
+Example output:
+
+```
+3 GC candidate layer(s) for database 'mydb':
+  a1b2c3d4-5e6f-7a8b-9c0d-1e2f3a4b5c6d  mydb/active-a1b2c3d4-5e6f-7a8b-9c0d-1e2f3a4b5c6d.layer
+  c3d4e5f6-7a8b-9c0d-1e2f-3a4b5c6d7e8f  mydb/active-c3d4e5f6-7a8b-9c0d-1e2f-3a4b5c6d7e8f.layer
+  e5f6a7b8-9c0d-1e2f-3a4b-5c6d7e8f9a0b  mydb/active-e5f6a7b8-9c0d-1e2f-3a4b-5c6d7e8f9a0b.layer
+(dry-run — no layers deleted)
+```
+
+<Warning>
+Always run with `--dry-run` first in production to confirm which layers will be removed before executing a destructive GC pass.
+</Warning>
+
+## What GC candidates are
+
+A layer is eligible for garbage collection when both of the following are true:
+
+- Its `status` is `'sealed'` (it is no longer the active write target)
+- Its `ref_count` is `0` (no snapshot references it)
+
+Reference counts are incremented when a snapshot is created and decremented when a snapshot is dropped. Any layer still referenced by at least one snapshot is protected from GC regardless of age.
+
+```sql
+-- Query that gc_candidates() runs internally
+SELECT id, storage_uri
+FROM openduck_layer
+WHERE db_id = $1
+  AND status = 'sealed'
+  AND ref_count = 0
+ORDER BY sealed_at;
+```
+
+## How GC works step by step
+
+<Steps>
+  <Step title="Connect to Postgres and resolve the database">
+    GC opens a connection pool to the Postgres metadata store and looks up the `openduck_db` row for the given `--db` name.
+  </Step>
+  <Step title="Compact extents">
+    `compact_extents` runs an `UPDATE` that marks any extent whose logical range is fully covered by a later layer's extent as superseded (sets `superseded_by`). This step ensures that GC candidates accurately reflect which layers still serve live data.
+
+    ```sql
+    UPDATE openduck_extent e
+    SET superseded_by = newer.id
+    FROM openduck_extent newer
+    JOIN openduck_layer nl ON nl.id = newer.layer_id
+    JOIN openduck_layer ol ON ol.id = e.layer_id
+    WHERE e.db_id = $1
+      AND newer.db_id = $1
+      AND e.superseded_by IS NULL
+      AND newer.superseded_by IS NULL
+      AND newer.id <> e.id
+      AND nl.seq > ol.seq
+      AND newer.logical_start <= e.logical_start
+      AND newer.logical_start + newer.length >= e.logical_start + e.length
+    ```
+  </Step>
+  <Step title="Identify GC candidates">
+    `gc_candidates` returns all sealed layers with `ref_count = 0`, ordered by `sealed_at`. The command prints each candidate's layer ID and `storage_uri`.
+  </Step>
+  <Step title="Delete segment files from disk">
+    For each candidate, the segment file at `data-dir/storage_uri` is removed with `std::fs::remove_file`. If the file does not exist (e.g., already cleaned up externally), the step is skipped with a warning rather than aborting.
+  </Step>
+  <Step title="Delete layer records from Postgres">
+    `delete_layer` runs inside a single transaction that deletes all `openduck_extent` rows for the layer and then the `openduck_layer` row itself.
+
+    ```sql
+    -- Inside a single transaction:
+    DELETE FROM openduck_extent WHERE layer_id = $1;
+    DELETE FROM openduck_layer  WHERE id = $1;
+    ```
+  </Step>
+  <Step title="Report results">
+    The command prints how many layers were deleted out of the total number of candidates.
+
+    ```
+    Deleted 3/3 layer(s)
+    ```
+  </Step>
+</Steps>
+
+## When to run GC
+
+<CardGroup cols={2}>
+  <Card title="After sealing many snapshots" icon="layer-group">
+    Each seal creates a new layer. If old snapshots are regularly dropped, their layers accumulate as GC candidates. Run GC periodically (e.g., nightly) to keep storage usage bounded.
+  </Card>
+  <Card title="Under disk pressure" icon="hard-drive">
+    If the `data-dir` volume is filling up, run `gc --dry-run` first to estimate reclaim potential, then run without `--dry-run` to free the space immediately.
+  </Card>
+  <Card title="After a large batch of writes" icon="database">
+    Workloads that write and seal frequently (event ingestion, ETL) accumulate layers quickly. Schedule GC as a follow-up step in the pipeline.
+  </Card>
+  <Card title="Before a storage migration" icon="arrow-right-arrow-left">
+    Running GC before moving `data-dir` to new hardware reduces the amount of data to transfer by eliminating unreferenced segment files.
+  </Card>
+</CardGroup>
+
+<Note>
+GC never touches the active layer or any layer still referenced by a snapshot. It is safe to run GC while the gateway and workers are serving live traffic.
+</Note>

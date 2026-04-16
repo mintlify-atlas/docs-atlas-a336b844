@@ -1,0 +1,236 @@
+---
+title: "Hybrid dual execution in OpenDuck"
+description: "How OpenDuck splits SQL into LOCAL and REMOTE fragments, inserts bridge operators at placement boundaries, and streams Arrow IPC results back for local joins."
+---
+
+Hybrid execution means that one SQL statement runs in two places at once. When you write `SELECT p.name, SUM(s.amount) FROM local.products p JOIN cloud.sales s ON p.id = s.product_id`, OpenDuck does not serialize the query and send the whole thing to a remote worker. Instead, the gateway analyzes the plan, marks each operator with a placement label (`LOCAL` or `REMOTE`), inserts **bridge operators** at every boundary where data crosses the wire, and coordinates execution so that only intermediate results travel over gRPC. Your laptop's DuckDB instance performs the final join or aggregation with full access to the local optimizer.
+
+## Placement labels
+
+Every node in the hybrid plan tree carries a `Placement`:
+
+```rust
+pub enum Placement {
+    /// Execute inside the client-side DuckDB process.
+    Local,
+    /// Ship to a remote OpenDuck worker via gRPC.
+    Remote,
+    /// Let the planner decide based on catalog location and cost heuristics.
+    Auto,
+}
+```
+
+`Auto` is the default for plan nodes built from plain SQL with no explicit hints. The planner resolves `Auto` nodes by inspecting the `TableSourceRegistry` — if all descendant scans reference remote tables, the node becomes `Remote`; if they are all local, it becomes `Local`; in mixed cases it becomes `Local` and bridge operators are inserted for the remote subtrees.
+
+## Plan node types
+
+The gateway represents the rewritten plan as a tree of `PlanNode` values:
+
+```rust
+pub struct PlanNode {
+    pub id: u32,
+    pub kind: NodeKind,
+    pub placement: Placement,
+    pub children: Vec<PlanNode>,
+}
+
+pub enum NodeKind {
+    Scan { table: String },
+    HashJoin { condition: String },
+    Aggregate { keys: Vec<String> },
+    Project { columns: Vec<String> },
+    Filter { predicate: String },
+    /// Inserted at every L/R boundary — materialises one side and streams it.
+    Bridge { direction: BridgeDirection },
+    /// Explicit openduck_run() hint applied by the user.
+    RunHint { sql: String, placement: Placement },
+    /// Opaque SQL fragment forwarded to a worker verbatim.
+    RemoteSql { sql: String },
+}
+```
+
+## Bridge operators
+
+When a child node has a different placement than its parent, `insert_bridges` wraps it in a `Bridge` node:
+
+```rust
+pub enum BridgeDirection {
+    RemoteToLocal,   // "R→L": worker result streams into local DuckDB
+    LocalToRemote,   // "L→R": local data is shipped to the worker
+}
+```
+
+The bridge materializes its child as Arrow IPC batches, streams them across gRPC, and presents them as a temporary DuckDB table on the receiving side. The README's annotated EXPLAIN output shows this layout clearly:
+
+```
+[LOCAL]  HashJoin(l.id = r.id)
+  [LOCAL]  Scan(products)          ← your laptop
+  [LOCAL]  Bridge(R→L)
+    [REMOTE] Scan(sales)           ← remote worker
+```
+
+The `Bridge(R→L)` node is entirely transparent to the `HashJoin` above it — it looks like a local scan from the join's perspective.
+
+## Explicit placement hints
+
+You can force placement at query time using the `openduck_run` table function:
+
+<Tabs>
+  <Tab title="Remote hint">
+    ```sql
+    -- Execute the aggregation on the remote worker; stream the result locally.
+    SELECT * FROM openduck_run('REMOTE', 'SELECT region, COUNT(*) FROM events GROUP BY region');
+    ```
+  </Tab>
+  <Tab title="Local hint">
+    ```sql
+    -- Force this fragment to stay local (the gateway rejects LOCAL hints; they
+    -- must be handled client-side before the request reaches the gateway).
+    SELECT * FROM openduck_run('LOCAL', 'SELECT * FROM local_table');
+    ```
+  </Tab>
+  <Tab title="Compound hint">
+    ```sql
+    -- Outer query is LOCAL; the embedded openduck_run call is REMOTE.
+    SELECT l.*
+    FROM   local_t l
+    JOIN   openduck_run('REMOTE', 'SELECT * FROM big_remote_table') r
+        ON l.id = r.id;
+    ```
+  </Tab>
+</Tabs>
+
+The gateway parses hints with `parse_openduck_run` (simple form) or `parse_compound_hint` (SQL containing a nested `openduck_run(...)` call). Both parsers handle quoted string literals and nested parentheses correctly:
+
+```rust
+pub fn parse_openduck_run(hint: &str) -> Option<PlanNode>
+pub fn parse_compound_hint(sql: &str) -> Option<PlanNode>
+```
+
+`Placement::parse` accepts short aliases too: `"L"` → `Local`, `"R"` → `Remote`, `"A"` → `Auto`.
+
+## Automatic placement with `TableSourceRegistry`
+
+When no explicit hint is present, the gateway uses the `TableSourceRegistry` to assign placements to `Auto` nodes:
+
+```rust
+pub struct TableSource {
+    /// Fully qualified table name (e.g. "mydb.public.users").
+    pub table: String,
+    /// Federation provider name (e.g. "openduck-worker").
+    pub provider: String,
+    /// Opaque compute context identifying the specific backend instance.
+    /// Workers sharing the same compute_context are co-located.
+    pub compute_context: String,
+    /// Database the table belongs to.
+    pub database: String,
+}
+
+pub struct TableSourceRegistry {
+    sources: HashMap<String, TableSource>,
+}
+```
+
+The registry exposes `is_remote(table)` and `are_co_located(a, b)`. Two tables are co-located when they share the same `provider` and `compute_context` — meaning they can be joined on the worker without a bridge.
+
+`resolve_auto_with_registry` walks the plan tree bottom-up:
+1. A `Scan` node becomes `Remote` if its table is in the registry, `Local` otherwise.
+2. A non-leaf node inherits the majority placement of its children; ties go to `Local`.
+
+## Compute pushdown
+
+`pushdown_federable_subplans` collapses entire remote subtrees into a single `RemoteSql` node, minimizing round-trips:
+
+```rust
+pub fn pushdown_federable_subplans(root: &mut PlanNode, registry: &TableSourceRegistry)
+```
+
+The algorithm is **top-down largest-subplan-first**: starting at the root, it checks whether every descendant scan belongs to the same `compute_context`. If yes, the whole subtree is replaced with a `RemoteSql { sql }` node carrying the reconstructed SQL. If not, it recurses into each child independently.
+
+```rust
+// Before pushdown
+HashJoin(s.pid = p.id)   [REMOTE]
+  Scan(sales)            [REMOTE]  ← compute_context = "ctx1"
+  Scan(products)         [REMOTE]  ← compute_context = "ctx1"
+
+// After pushdown — one gRPC call instead of two
+RemoteSql("SELECT * FROM (SELECT * FROM sales) _l JOIN (SELECT * FROM products) _r ON s.pid = p.id")
+```
+
+Mixed-context joins are not collapsed — each side becomes its own `RemoteSql` with a bridge between them.
+
+## Enabling hybrid mode
+
+Set the `OPENDUCK_HYBRID` environment variable before starting the gateway:
+
+```bash
+export OPENDUCK_HYBRID=1
+cargo run -p openduck -- serve -d mydb --token your-token
+```
+
+When `OPENDUCK_HYBRID=1`, the gateway inspects every incoming SQL string for `openduck_run(...)` calls, rewrites the plan, and logs the annotated EXPLAIN output at `DEBUG` level before forwarding the remote fragment to a worker.
+
+## Execution flow
+
+<Steps>
+  <Step title="Client sends SQL to gateway">
+    The client extension calls `ExecuteFragment` with the raw SQL (or a structured plan in future milestones) as the `plan` field.
+  </Step>
+  <Step title="Gateway parses placement hints">
+    If `OPENDUCK_HYBRID=1`, the gateway runs `parse_openduck_run` or `parse_compound_hint` to detect explicit hints. It logs the annotated plan with `explain_annotated`.
+  </Step>
+  <Step title="Remote fragment forwarded to worker">
+    The gateway extracts the `REMOTE` SQL fragment and forwards it to the selected worker via `ExecuteFragment`. Worker selection uses the `WorkerRegistry` with database-affinity routing.
+  </Step>
+  <Step title="Worker streams Arrow IPC">
+    The worker executes the SQL in its embedded DuckDB instance and streams `ExecuteFragmentChunk` messages containing `ArrowIpcBatch` payloads back through the gateway to the client.
+  </Step>
+  <Step title="Client materializes remote results">
+    The client extension collects the Arrow IPC batches and loads them into a local DuckDB temporary table using the `Appender` API (`append_record_batch`), which is orders of magnitude faster than per-row INSERT.
+  </Step>
+  <Step title="Local query executes">
+    The client runs the `LOCAL` fragment of the query against the local DuckDB connection, referencing the materialized remote data as `__remote`. The full DuckDB optimizer is available for this step.
+  </Step>
+</Steps>
+
+## Fallback to local-only execution
+
+If the remote worker is unreachable, `HybridError::Unavailable` is returned. This error variant is explicitly marked as fallback-eligible:
+
+```rust
+pub enum HybridError {
+    /// Worker or gateway is unreachable — caller may fall back to local-only.
+    Unavailable(String),
+    /// Worker returned an error during execution.
+    WorkerError(String),
+    /// Data decoding or materialization failed.
+    DataError(String),
+    /// Authentication failure.
+    AuthError(String),
+}
+
+impl HybridError {
+    pub fn is_fallback_eligible(&self) -> bool {
+        matches!(self, HybridError::Unavailable(_))
+    }
+}
+```
+
+`execute_hybrid_join_with_fallback` accepts an optional `fallback_sql` parameter. When the worker is unavailable, it logs a warning and runs `fallback_sql` locally instead of returning an error. `WorkerError` and `AuthError` are not fallback-eligible — they indicate a definitive failure that a local retry cannot fix.
+
+<Warning>
+  Fallback results may be incomplete if the fallback SQL does not have access to the data that would have come from the remote worker. Design fallback queries carefully for your consistency requirements.
+</Warning>
+
+## EXPLAIN output format
+
+The gateway uses `explain_annotated` to produce a human-readable plan with placement labels for debugging:
+
+```
+[LOCAL] HashJoin(l.id = r.id)
+  [LOCAL] Scan(orders)
+  [LOCAL] Bridge(R→L)
+    [REMOTE] Scan(lineitem)
+```
+
+Each line shows the `[PLACEMENT]` label followed by the operator kind. Bridge nodes display their direction as `R→L` or `L→R`.

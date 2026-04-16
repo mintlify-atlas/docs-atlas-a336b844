@@ -1,0 +1,277 @@
+---
+title: "OpenDuck's open gRPC + Arrow IPC protocol"
+description: "OpenDuck's minimal gRPC protocol: ExecuteFragment streams Arrow IPC results, CancelExecution stops queries, RegisterWorker and Heartbeat manage the worker pool."
+---
+
+OpenDuck's wire protocol is intentionally minimal. The entire protocol surface that a backend must implement to serve queries is **two RPCs**: one to execute a fragment and stream results, and one to cancel an in-flight execution. Two additional RPCs — `RegisterWorker` and `Heartbeat` — handle dynamic worker registration and liveness, but they are optional; workers can also be configured statically via environment variables. Any gRPC service that implements `ExecutionService` and returns Arrow IPC byte streams is a valid OpenDuck backend.
+
+## Protocol definition
+
+The full service is defined in `proto/openduck/v1/execution.proto`:
+
+```protobuf
+syntax = "proto3";
+package openduck.v1;
+
+service ExecutionService {
+  // Execute a remote plan fragment; stream result batches (Arrow IPC bytes).
+  rpc ExecuteFragment(ExecuteFragmentRequest) returns (stream ExecuteFragmentChunk);
+  rpc CancelExecution(CancelRequest) returns (CancelReply);
+  // Workers register capabilities so the gateway can route by database affinity.
+  rpc RegisterWorker(WorkerRegistration) returns (RegisterWorkerReply);
+  // Workers send periodic heartbeats to keep their registration alive.
+  rpc Heartbeat(HeartbeatRequest) returns (HeartbeatReply);
+}
+```
+
+## `ExecuteFragment` — the core RPC
+
+`ExecuteFragment` is a server-streaming RPC: the client sends one request and receives a stream of chunks until the worker signals completion or error.
+
+### Request
+
+```protobuf
+message ExecuteFragmentRequest {
+  // Serialized plan IR or opaque DuckDB fragment.
+  // M2: UTF-8 SQL string. M3: structured IR with per-operator placement.
+  bytes plan = 1;
+  string database = 2;
+  // Snapshot/consistency token for differential storage reads.
+  optional string snapshot_id = 3;
+  // Bearer-style auth token.
+  string access_token = 4;
+  // Client or gateway assigned execution id for cancel routing.
+  string execution_id = 5;
+}
+```
+
+<CardGroup cols={2}>
+  <Card title="plan" icon="code">
+    The SQL (or future structured IR) to execute. In the current milestone (M2), this is a UTF-8 SQL string sent as raw bytes.
+  </Card>
+  <Card title="database" icon="database">
+    The logical database name. Used by the gateway for affinity-based worker selection.
+  </Card>
+  <Card title="snapshot_id" icon="camera">
+    Optional. Pins the read to a specific differential storage snapshot for consistent reads across concurrent writers.
+  </Card>
+  <Card title="access_token" icon="key">
+    Bearer token. Must match `OPENDUCK_TOKEN` on the server. Omit in dev mode when `OPENDUCK_TOKEN` is unset.
+  </Card>
+  <Card title="execution_id" icon="fingerprint">
+    Unique identifier for this execution. Used to route `CancelExecution` to the correct worker. The gateway assigns one if the client sends an empty string.
+  </Card>
+</CardGroup>
+
+### Response stream
+
+```protobuf
+message ExecuteFragmentChunk {
+  oneof payload {
+    ArrowIpcBatch arrow_batch = 1;
+    string error = 2;
+    bool finished = 3;
+  }
+}
+
+message ArrowIpcBatch {
+  bytes ipc_stream_payload = 1;
+}
+```
+
+Each chunk carries exactly one of three payloads:
+
+<Tabs>
+  <Tab title="ArrowIpcBatch">
+    Raw Arrow IPC stream bytes. A single chunk may contain one or more `RecordBatch` messages serialized in the Arrow IPC streaming format. The client reads them with `arrow::ipc::StreamReader`:
+
+    ```rust
+    Some(Payload::ArrowBatch(b)) if !b.ipc_stream_payload.is_empty() => {
+        let cursor = std::io::Cursor::new(b.ipc_stream_payload);
+        let reader = StreamReader::try_new(cursor, None)?;
+        for batch in reader {
+            batches.push(batch?);
+        }
+    }
+    ```
+  </Tab>
+  <Tab title="Error">
+    A string error message. The stream terminates after an error chunk. The client should surface this as a query error:
+
+    ```rust
+    Some(Payload::Error(e)) => return Err(HybridError::WorkerError(e)),
+    ```
+  </Tab>
+  <Tab title="Finished">
+    A boolean `true` signals clean end-of-stream. The client breaks out of its receive loop:
+
+    ```rust
+    Some(Payload::Finished(true)) => break,
+    ```
+  </Tab>
+</Tabs>
+
+## `CancelExecution`
+
+```protobuf
+message CancelRequest {
+  string execution_id = 1;
+  string access_token = 2;
+}
+
+message CancelReply {
+  bool acknowledged = 1;
+}
+```
+
+The gateway tracks which worker is handling each `execution_id`. On receiving a `CancelExecution` call, it looks up the worker endpoint and forwards the cancel request. `acknowledged = false` means the execution was not found (already finished or never started).
+
+## `RegisterWorker` — dynamic worker registration
+
+Workers call `RegisterWorker` once at startup to advertise themselves to the gateway:
+
+```protobuf
+message WorkerRegistration {
+  string worker_id = 1;      // UUID recommended
+  string endpoint = 2;       // gRPC endpoint the gateway should use
+  repeated string databases = 3;  // databases this worker can serve (empty = any)
+  string compute_context = 4;     // opaque context for co-location (e.g. "region=us-east-1")
+  uint32 max_concurrency = 5;     // 0 = unlimited
+}
+
+message RegisterWorkerReply {
+  bool accepted = 1;
+}
+```
+
+The `compute_context` field ties into hybrid execution's co-location logic: workers with identical `compute_context` values are treated as interchangeable for routing, and the planner collapses joins between tables hosted on the same context into a single `RemoteSql` node.
+
+## `Heartbeat` — liveness
+
+```protobuf
+message HeartbeatRequest { string worker_id = 1; }
+message HeartbeatReply   { bool acknowledged = 1; }
+```
+
+Workers send a `Heartbeat` RPC every 30–60 seconds. The gateway evicts workers whose last heartbeat is older than 90 seconds. `acknowledged = false` means the worker is not registered (it should re-register):
+
+```rust
+const HEARTBEAT_TTL: Duration = Duration::from_secs(90);
+const REAPER_INTERVAL: Duration = Duration::from_secs(30);
+```
+
+## Worker registry and affinity routing
+
+The `WorkerRegistry` in the gateway maps registered workers to databases:
+
+```rust
+pub struct RegisteredWorker {
+    pub worker_id: String,
+    pub endpoint: String,
+    pub databases: Vec<String>,
+    pub compute_context: String,
+    pub max_concurrency: u32,
+    pub last_heartbeat: Instant,
+}
+```
+
+Worker selection in `GatewayImpl::select_worker` follows this priority order:
+
+<Steps>
+  <Step title="Registry with affinity">
+    Workers that explicitly list the requested `database` in their `databases` field are preferred. Among them, round-robin selection applies.
+  </Step>
+  <Step title="Registry round-robin">
+    If no worker declares affinity for the database, all registered workers are eligible. Round-robin applies.
+  </Step>
+  <Step title="Static fallback">
+    If the registry is empty, the gateway falls back to the static worker list from `OPENDUCK_WORKER_ADDRS` (comma-separated endpoints). This allows zero-config single-worker deployments.
+  </Step>
+</Steps>
+
+If no worker is available at all, the gateway returns `Status::failed_precondition` with a message instructing the operator to set `OPENDUCK_WORKER_ADDRS` or register workers via the `RegisterWorker` RPC.
+
+## Backpressure
+
+The gateway limits concurrent fragment executions using a `Semaphore`:
+
+```rust
+/// Max concurrent fragment executions per gateway process.
+/// Controlled by OPENDUCK_MAX_IN_FLIGHT (default: 64).
+pub fn max_in_flight() -> usize {
+    std::env::var("OPENDUCK_MAX_IN_FLIGHT")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(64)
+}
+```
+
+Each `ExecuteFragment` request acquires one permit before forwarding to a worker. The permit is held for the lifetime of the streaming response and released when the stream closes, providing natural backpressure without explicit flow control on the gRPC layer.
+
+## How Arrow IPC is streamed
+
+Arrow IPC uses a well-known binary framing format: a schema message followed by zero or more `RecordBatch` messages, each prefixed with an 8-byte continuation marker and a 4-byte metadata length. OpenDuck does not fragment batches across chunk boundaries — each `ArrowIpcBatch.ipc_stream_payload` is a complete, self-describing IPC stream that can be decoded independently.
+
+On the C++ extension side, `GrpcStreamImpl::Next()` returns one IPC payload per call:
+
+```cpp
+std::optional<std::string> Next() override {
+    ::openduck::v1::ExecuteFragmentChunk chunk;
+    if (!reader_->Read(&chunk)) {
+        finished_ = true;
+        // ...
+        return std::nullopt;
+    }
+    switch (chunk.payload_case()) {
+    case kArrowBatch:
+        return chunk.arrow_batch().ipc_stream_payload();
+    case kError:
+        finished_ = true;
+        throw std::runtime_error("Remote execution error: " + chunk.error());
+    case kFinished:
+        finished_ = true;
+        return std::nullopt;
+    }
+}
+```
+
+`ReadAllIpcBatches` decodes the returned bytes into `arrow::RecordBatch` objects and enqueues them for the scan function to drain into DuckDB `DataChunk`s.
+
+## OpenDuck vs Arrow Flight SQL
+
+OpenDuck's protocol shares Arrow IPC as a data format with Arrow Flight SQL but is otherwise a different system:
+
+| | Arrow Flight SQL | OpenDuck |
+|---|---|---|
+| **Scope** | Any SQL database | DuckDB-specific |
+| **RPCs** | ~15 (GetTables, GetFlightInfo, DoGet, DoPut, ...) | 4 (2 core + 2 lifecycle) |
+| **Catalog** | Server-side | Extension-side (DuckDB catalog entries) |
+| **Execution** | Full query on server | Hybrid — split across local and remote |
+| **Optimizer** | Client-side, unaware of server tables | DuckDB optimizer sees remote tables natively |
+
+Arrow Flight SQL's `~15` RPCs cover catalog discovery, prepared statements, transactions, and DML. OpenDuck outsources all of that to the DuckDB extension and the differential storage layer, leaving only two RPCs that a backend actually needs to implement to be query-compatible.
+
+## Implementing a compatible backend
+
+Any gRPC server that satisfies the following contract is a valid OpenDuck backend:
+
+<Steps>
+  <Step title="Implement ExecuteFragment">
+    Accept an `ExecuteFragmentRequest`. Execute the SQL in `plan` (UTF-8 bytes) against the database in `database`. Validate `access_token` if your deployment requires auth.
+  </Step>
+  <Step title="Stream ArrowIpcBatch chunks">
+    For each batch of results, serialize it as an Arrow IPC stream and send it as an `ExecuteFragmentChunk { arrow_batch: ArrowIpcBatch { ipc_stream_payload: ... } }`.
+  </Step>
+  <Step title="Signal completion">
+    Send a final `ExecuteFragmentChunk { finished: true }` to signal clean end-of-stream.
+  </Step>
+  <Step title="Handle errors">
+    On execution failure, send `ExecuteFragmentChunk { error: "error message" }` and close the stream. Do not mix error and batch chunks.
+  </Step>
+</Steps>
+
+`RegisterWorker` and `Heartbeat` are optional if you configure the gateway with a static `OPENDUCK_WORKER_ADDRS` pointing to your backend. `CancelExecution` is optional if you do not need mid-query cancellation.
+
+<Tip>
+  The protobuf definition at `proto/openduck/v1/execution.proto` is the authoritative spec. Generate bindings for any language that has a protobuf + gRPC code generator. The Rust bindings are generated by `exec-proto` using `tonic-build`.
+</Tip>

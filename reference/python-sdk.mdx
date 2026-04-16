@@ -1,0 +1,334 @@
+---
+title: "OpenDuck Python SDK reference"
+description: "API reference for the openduck Python package: connect() parameters, OpenDuckConnection methods, URI schemes, extension detection, and context manager support."
+---
+
+The `openduck` package wraps DuckDB's Python API with automatic extension loading and remote database attachment in a single call. When you call `openduck.connect()`, it loads the OpenDuck DuckDB extension, runs `ATTACH 'openduck:<db>?...' AS <alias>`, and returns an `OpenDuckConnection` whose default catalog is the remote database. Table names like `users` resolve transparently through the remote catalog via gRPC — no `cloud.` prefix required unless you are querying outside the attached alias.
+
+```bash
+pip install -e clients/python
+```
+
+```python
+import openduck
+
+with openduck.connect("mydb", token="my-token") as con:
+    con.sql("SELECT * FROM users LIMIT 10").show()
+```
+
+---
+
+## `openduck.connect()`
+
+Creates a DuckDB in-memory connection, loads the OpenDuck extension, attaches the remote database, and returns an `OpenDuckConnection`.
+
+<ParamField body="database" type="str" default='"default"'>
+  Database name or a full URI string. Accepts three forms:
+
+  - Plain name: `"mydb"` — connects to a database named `mydb` on the configured endpoint.
+  - Short URI: `"od:mydb"` — equivalent to the plain form with the `od:` scheme prefix stripped.
+  - Full URI: `"openduck:mydb?endpoint=http://localhost:7878&token=xxx"` — all connection parameters parsed from the URI. Explicit keyword arguments override URI values.
+</ParamField>
+
+<ParamField body="token" type="str">
+  Access token sent as `access_token` in every `ExecuteFragmentRequest`. Falls back to the `OPENDUCK_TOKEN` environment variable. Required unless `OPENDUCK_TOKEN` is set — raises `ValueError` if neither is provided.
+</ParamField>
+
+<ParamField body="endpoint" type="str">
+  Gateway gRPC endpoint. Falls back to `OPENDUCK_ENDPOINT`, then `http://127.0.0.1:7878`.
+</ParamField>
+
+<ParamField body="extension_path" type="str">
+  Absolute path to the `openduck.duckdb_extension` binary. When omitted, `connect()` calls `find_extension()` which checks `OPENDUCK_EXTENSION_PATH` first, then the standard build output path relative to the package location:
+
+  ```
+  extensions/openduck/build/release/extension/openduck/openduck.duckdb_extension
+  ```
+
+  If neither location resolves, the SDK falls back to `INSTALL openduck; LOAD openduck;` — which requires the extension to be published to the DuckDB extension repository.
+</ParamField>
+
+<ParamField body="alias" type="str" default='"cloud"'>
+  SQL alias for the `ATTACH`ed remote database. The SDK also runs `USE <alias>` so unqualified table names resolve to the remote catalog. Change this when connecting to multiple remote databases from the same process.
+</ParamField>
+
+<ParamField body="**duckdb_config" type="Any">
+  Extra keyword arguments passed directly to `duckdb.connect()`. `allow_unsigned_extensions` is always set to `"true"` by default (required for loading the unsigned extension binary).
+</ParamField>
+
+**Returns:** `OpenDuckConnection`
+
+**Raises:** `ValueError` — when no token is provided via `token=`, URI query parameter, or `OPENDUCK_TOKEN`.
+
+### Connection examples
+
+```python
+# Minimal: uses OPENDUCK_TOKEN and OPENDUCK_ENDPOINT env vars
+con = openduck.connect("mydb")
+
+# Explicit credentials
+con = openduck.connect("mydb", token="my-token", endpoint="http://localhost:7878")
+
+# Short URI
+con = openduck.connect("od:mydb")
+
+# Full URI with inline credentials
+con = openduck.connect("openduck:mydb?endpoint=http://localhost:7878&token=my-token")
+
+# Custom alias (connect to two remote databases at once)
+prod = openduck.connect("production", token="prod-token", alias="prod")
+staging = openduck.connect("staging", token="stg-token", alias="staging")
+```
+
+### URI format
+
+`parse_uri()` recognises two URI schemes:
+
+| Scheme | Example |
+|---|---|
+| `openduck:` | `openduck:mydb?endpoint=http://localhost:7878&token=xxx` |
+| `od:` | `od:mydb` |
+
+Query parameters in the URI (`endpoint`, `token`) are extracted as connection parameters. Explicit keyword arguments to `connect()` take precedence over URI values.
+
+---
+
+## `OpenDuckConnection`
+
+A thin wrapper around `duckdb.DuckDBPyConnection` with the remote database attached and `USE <alias>` applied. All SQL executed through this object runs against the remote catalog by default.
+
+```python
+con = openduck.connect("mydb", token="my-token")
+# con.alias == "cloud"
+# con.database == "mydb"
+```
+
+### Attributes
+
+| Attribute | Type | Description |
+|---|---|---|
+| `alias` | `str` | SQL alias for the attached remote database (default `"cloud"`). |
+| `database` | `str` | Remote database name as parsed from the `database` argument. |
+
+### Methods
+
+#### `sql(query)`
+
+Run a SQL query on the remote database. Returns a `duckdb.DuckDBPyRelation` — a lazy relation you can chain with `.show()`, `.fetchall()`, `.fetchdf()`, `.arrow()`, etc.
+
+```python
+con.sql("SELECT * FROM users").show()
+con.sql("SELECT count(*) FROM events WHERE ts > '2025-01-01'").fetchone()
+df = con.sql("SELECT department, count(*) FROM employees GROUP BY 1").fetchdf()
+```
+
+**Parameters:**
+
+| Parameter | Type | Description |
+|---|---|---|
+| `query` | `str` | SQL query string. Table names resolve through the remote catalog. |
+
+**Returns:** `duckdb.DuckDBPyRelation`
+
+---
+
+#### `execute(query, parameters=None)`
+
+Execute a SQL statement. Use this for DDL statements or when you need to fetch results with a subsequent `.fetchall()` / `.fetchone()` call on the connection.
+
+```python
+con.execute("SELECT sum(revenue) FROM sales")
+total = con.fetchone()[0]
+```
+
+**Parameters:**
+
+| Parameter | Type | Description |
+|---|---|---|
+| `query` | `str` | SQL statement. |
+| `parameters` | `Any` | Optional query parameters (passed to `duckdb.DuckDBPyConnection.execute()`). |
+
+**Returns:** `duckdb.DuckDBPyConnection`
+
+---
+
+#### `fetchall()`
+
+Fetch all rows from the last executed query.
+
+```python
+con.execute("SELECT id, name FROM users LIMIT 5")
+rows = con.fetchall()
+for row in rows:
+    print(row)
+```
+
+**Returns:** `list` of tuples.
+
+---
+
+#### `fetchone()`
+
+Fetch one row from the last executed query.
+
+```python
+con.execute("SELECT count(*) FROM events")
+count = con.fetchone()[0]
+```
+
+**Returns:** A single tuple, or `None` if no rows remain.
+
+---
+
+#### `fetchdf()`
+
+Fetch all rows from the last executed query as a pandas `DataFrame`. Requires `pandas` to be installed.
+
+```python
+df = con.sql("SELECT * FROM events WHERE ts > '2025-01-01'").fetchdf()
+print(df.head())
+```
+
+**Returns:** `pandas.DataFrame`
+
+---
+
+#### `close()`
+
+Close the underlying DuckDB connection and release all resources. After calling `close()`, the `OpenDuckConnection` object must not be used.
+
+```python
+con.close()
+```
+
+**Returns:** `None`
+
+---
+
+#### `raw` (property)
+
+Access the underlying `duckdb.DuckDBPyConnection` directly. Use this for local queries, hybrid joins across local and remote data, loading local files, or any DuckDB feature not exposed by `OpenDuckConnection`.
+
+```python
+# Create a local table
+con.raw.execute("CREATE TABLE local_products (id INT, name VARCHAR)")
+con.raw.execute("INSERT INTO local_products VALUES (1, 'Widget'), (2, 'Gadget')")
+
+# Join local data with remote data — the query optimizer sees both catalogs
+con.raw.sql("""
+    SELECT p.name, s.revenue
+    FROM local_products p
+    JOIN cloud.sales s ON p.id = s.product_id
+""").show()
+```
+
+**Returns:** `duckdb.DuckDBPyConnection`
+
+---
+
+## Context manager protocol
+
+`OpenDuckConnection` implements the context manager protocol. The connection is closed automatically when the `with` block exits, even if an exception is raised.
+
+```python
+with openduck.connect("mydb", token="my-token") as con:
+    con.sql("SELECT * FROM users").show()
+    df = con.sql("SELECT * FROM events LIMIT 1000").fetchdf()
+# con.close() called automatically here
+```
+
+---
+
+## Extension detection
+
+`find_extension()` resolves the `.duckdb_extension` binary using the following priority order:
+
+1. `OPENDUCK_EXTENSION_PATH` environment variable — if set and the file exists, it is used as-is.
+2. The standard build output path relative to the `openduck` package location:
+   ```
+   extensions/openduck/build/release/extension/openduck/openduck.duckdb_extension
+   ```
+3. If neither location resolves, `connect()` falls back to:
+   ```sql
+   INSTALL openduck;
+   LOAD openduck;
+   ```
+   This requires the extension to be published to the DuckDB community extension repository, which has not happened yet as of v0.1.0.
+
+<Tip>
+  Set `OPENDUCK_EXTENSION_PATH` to the absolute path of your built extension binary to avoid the build tree search and make the path explicit in production deployments.
+</Tip>
+
+```bash
+export OPENDUCK_EXTENSION_PATH=/path/to/openduck.duckdb_extension
+```
+
+---
+
+## Direct DuckDB usage
+
+The Python wrapper is optional. You can use the OpenDuck extension directly with `duckdb` without installing the `openduck` package:
+
+```python
+import duckdb
+
+con = duckdb.connect(config={"allow_unsigned_extensions": "true"})
+con.execute("LOAD '/path/to/openduck.duckdb_extension';")
+con.execute("ATTACH 'openduck:mydb?endpoint=http://localhost:7878&token=xxx' AS cloud;")
+
+con.sql("SELECT * FROM cloud.users LIMIT 10").show()
+```
+
+---
+
+## Hybrid queries
+
+Use `con.raw` to mix local and remote data in a single query. The DuckDB optimizer sees both catalogs and the extension handles the gRPC transport for remote table scans.
+
+```python
+con = openduck.connect("warehouse", token="my-token")
+
+# Load a local CSV
+con.raw.execute("CREATE TABLE orders AS SELECT * FROM read_csv('data/orders.csv')")
+
+# Join local CSV with a remote table — the optimizer sees both
+con.raw.sql("""
+    SELECT o.order_id, o.amount, c.name, c.email
+    FROM orders o
+    JOIN cloud.customers c ON o.customer_id = c.id
+    ORDER BY o.amount DESC
+    LIMIT 20
+""").show()
+```
+
+---
+
+## Multiple remote databases
+
+Connect to multiple remote databases by using a different `alias` for each:
+
+```python
+import openduck
+
+prod = openduck.connect(
+    "production",
+    token="prod-token",
+    endpoint="http://prod:7878",
+    alias="prod",
+)
+staging = openduck.connect(
+    "staging",
+    token="staging-token",
+    endpoint="http://staging:7878",
+    alias="staging",
+)
+
+prod_count = prod.sql("SELECT count(*) FROM users").fetchone()[0]
+staging_count = staging.sql("SELECT count(*) FROM users").fetchone()[0]
+print(f"Production: {prod_count}, Staging: {staging_count}")
+
+prod.close()
+staging.close()
+```
+
+Each `openduck.connect()` call creates an independent DuckDB in-memory connection with its own attached remote database.

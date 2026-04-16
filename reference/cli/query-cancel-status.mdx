@@ -1,0 +1,212 @@
+---
+title: "openduck query, cancel, and status commands"
+description: "Send SQL to the gateway, cancel in-flight executions by ID, or health-check an endpoint — the openduck query, cancel, and status client commands."
+---
+
+OpenDuck ships three client-facing subcommands for interacting with a running gateway: `query` sends SQL and streams back results, `cancel` stops a specific execution by ID, and `status` performs a live health probe that measures both connection and query latency. All three connect to the same gateway endpoint and accept the same authentication token.
+
+## openduck query
+
+Sends a SQL string to the gateway, streams Arrow IPC result batches, and prints them in the requested format. The command exits with code `0` on success and `1` if the server returns an error payload.
+
+### Usage
+
+```bash
+openduck query [FLAGS] <SQL>
+```
+
+### Arguments
+
+<ParamField path="sql" type="string" required={true}>
+  The SQL statement to execute. Pass it as a positional argument. Quote the string to protect spaces and shell metacharacters.
+</ParamField>
+
+### Flags
+
+<ParamField path="--endpoint" type="string" required={false} default="http://127.0.0.1:7878">
+  Base URL of the gateway to connect to.
+</ParamField>
+
+<ParamField path="--token" type="string" required={false}>
+  Access token sent with the request. Falls back to the `OPENDUCK_TOKEN` environment variable when omitted.
+
+  Environment variable: `OPENDUCK_TOKEN`
+</ParamField>
+
+<ParamField path="--format" type="table | json | csv" required={false} default="table">
+  Output format for query results.
+
+  | Value | Description |
+  |---|---|
+  | `table` | Pretty-printed ASCII table (uses the Arrow pretty-printer). |
+  | `json` | Newline-delimited JSON — one JSON object per row. |
+  | `csv` | CSV with a header row on the first batch only. |
+</ParamField>
+
+### Examples
+
+```bash
+# Table output (default)
+openduck query "SELECT 42 AS answer"
+
+# JSON output, remote gateway
+openduck query \
+  --endpoint http://gateway.prod:7878 \
+  --token my-secret-token \
+  --format json \
+  "SELECT * FROM users LIMIT 100"
+
+# CSV piped to a file
+openduck query --format csv "SELECT * FROM events" > events.csv
+```
+
+**Example table output:**
+
+```
++--------+
+| answer |
++--------+
+| 42     |
++--------+
+```
+
+**Example JSON output:**
+
+```json
+{"id":1,"name":"Alice","created_at":"2024-01-15T12:00:00Z"}
+{"id":2,"name":"Bob","created_at":"2024-01-15T12:01:00Z"}
+```
+
+<Note>
+  When the query returns no rows, `openduck query` prints `(no results)` and exits with code `0`.
+</Note>
+
+---
+
+## openduck cancel
+
+Sends a cancellation request to the gateway for a specific execution. The gateway acknowledges whether the execution was found and cancelled or was already completed.
+
+### Usage
+
+```bash
+openduck cancel [FLAGS] <EXECUTION_ID>
+```
+
+### Arguments
+
+<ParamField path="execution_id" type="string" required={true}>
+  The UUID execution ID to cancel. Execution IDs are returned in error messages or can be logged by the gateway with `--verbose`.
+</ParamField>
+
+### Flags
+
+<ParamField path="--endpoint" type="string" required={false} default="http://127.0.0.1:7878">
+  Base URL of the gateway to connect to.
+</ParamField>
+
+<ParamField path="--token" type="string" required={false}>
+  Access token sent with the request. Falls back to the `OPENDUCK_TOKEN` environment variable when omitted.
+
+  Environment variable: `OPENDUCK_TOKEN`
+</ParamField>
+
+### Examples
+
+```bash
+# Cancel a specific execution
+openduck cancel a3f2b1c0-dead-beef-0000-1234567890ab
+
+# Cancel against a remote gateway
+openduck cancel \
+  --endpoint http://gateway.prod:7878 \
+  --token my-secret-token \
+  a3f2b1c0-dead-beef-0000-1234567890ab
+```
+
+**Example output (found and cancelled):**
+
+```
+Cancelled execution a3f2b1c0-dead-beef-0000-1234567890ab
+```
+
+**Example output (not found or already done):**
+
+```
+Execution a3f2b1c0-dead-beef-0000-1234567890ab not found or already completed
+```
+
+---
+
+## openduck status
+
+Probes the gateway with a lightweight `SELECT 1 AS health_check` query and reports connection latency, query latency, and overall health. Designed for use in health checks, monitoring scripts, and load balancer probes.
+
+### Usage
+
+```bash
+openduck status [FLAGS]
+```
+
+### Flags
+
+<ParamField path="--endpoint" type="string" required={false} default="http://127.0.0.1:7878">
+  Base URL of the gateway to probe.
+</ParamField>
+
+<ParamField path="--token" type="string" required={false}>
+  Access token sent with the probe query. Falls back to the `OPENDUCK_TOKEN` environment variable when omitted.
+
+  Environment variable: `OPENDUCK_TOKEN`
+</ParamField>
+
+### Output format and exit codes
+
+| Condition | Output | Exit code |
+|---|---|---|
+| Healthy | `OK  <endpoint>  connect=<X>ms  query=<Y>ms` | `0` |
+| Query returned an error | `UNHEALTHY  <endpoint>  error=<message>` | `1` |
+| Gateway unreachable | `UNREACHABLE  <endpoint>  (<error>)` | `1` |
+
+### Examples
+
+```bash
+# Check local gateway
+openduck status
+```
+
+```
+OK  http://127.0.0.1:7878  connect=2ms  query=5ms
+```
+
+```bash
+# Check remote gateway
+openduck status --endpoint http://gateway.prod:7878 --token my-secret-token
+```
+
+```
+OK  http://gateway.prod:7878  connect=18ms  query=31ms
+```
+
+```bash
+# Unhealthy gateway
+openduck status --endpoint http://gateway.prod:7878
+```
+
+```
+UNHEALTHY  http://gateway.prod:7878  error=execution failed: database not found
+```
+
+```bash
+# Use in a shell script
+if openduck status --endpoint http://gateway:7878; then
+  echo "Gateway is healthy, proceeding..."
+else
+  echo "Gateway is unavailable, aborting."
+  exit 1
+fi
+```
+
+<Tip>
+  Use `openduck status` as the health check command in Docker Compose, Kubernetes liveness/readiness probes, or any HTTP-agnostic monitoring system that checks exit codes.
+</Tip>

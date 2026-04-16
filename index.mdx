@@ -1,97 +1,102 @@
 ---
-title: "Introduction"
-description: "Welcome to the new home for your documentation"
+title: "OpenDuck: distributed DuckDB for everyone"
+description: "OpenDuck is open-source distributed DuckDB: differential storage, hybrid execution, and transparent remote attach — self-hosted, MIT-licensed, gRPC + Arrow IPC."
 ---
 
-## Setting up
+OpenDuck is an open-source implementation of the ideas pioneered by MotherDuck — distributed DuckDB with differential storage, hybrid (dual) execution, and transparent remote database attach. Run `ATTACH 'openduck:mydb'` and remote tables appear local. Queries split transparently across your machine and a remote worker. Storage is layered and snapshot-based.
 
-Get your documentation site up and running in minutes.
-
-<Card
-  title="Start here"
-  icon="rocket"
-  href="/quickstart"
-  horizontal
->
-  Follow our three step quickstart guide.
-</Card>
-
-## Make it yours
-
-Design a docs site that looks great and empowers your users.
-
-<Columns cols={2}>
-  <Card
-    title="Edit locally"
-    icon="pen-to-square"
-    href="/development"
-  >
-    Edit your docs locally and preview them in real time.
+<CardGroup cols={2}>
+  <Card title="Quickstart" icon="rocket" href="/quickstart">
+    Build the backend, load the extension, and run your first hybrid query in minutes.
   </Card>
-  <Card
-    title="Customize your site"
-    icon="palette"
-    href="/essentials/settings"
-  >
-    Customize the design and colors of your site to match your brand.
+  <Card title="Architecture" icon="diagram-project" href="/architecture">
+    Understand how the gateway, workers, differential storage, and DuckDB extension fit together.
   </Card>
-    <Card
-    title="Set up navigation"
-    icon="map"
-    href="/essentials/navigation"
-  >
-    Organize your docs to help users find what they need and succeed with your product.
+  <Card title="Core Concepts" icon="lightbulb" href="/concepts/differential-storage">
+    Learn about differential storage, hybrid execution, the open protocol, and the DuckDB catalog extension.
   </Card>
-  <Card
-    title="API documentation"
-    icon="terminal"
-    href="/api-reference/introduction"
-  >
-    Auto-generate API documentation from OpenAPI specifications.
+  <Card title="CLI Reference" icon="terminal" href="/reference/cli/serve">
+    Complete reference for all openduck commands: serve, gateway, worker, query, snapshot, and gc.
   </Card>
-</Columns>
+</CardGroup>
 
-## Create beautiful pages
+## What OpenDuck does
 
-Everything you need to create world-class documentation.
+OpenDuck gives DuckDB three new capabilities: **differential storage** that persists data as append-only immutable layers with snapshot isolation, **hybrid execution** that splits a single SQL query across your local machine and remote workers, and a **DuckDB-native catalog** that makes remote tables first-class citizens of the DuckDB optimizer.
 
-<Columns cols={2}>
-  <Card
-    title="Write with MDX"
-    icon="pen-fancy"
-    href="/essentials/markdown"
-  >
-    Use MDX to style your docs pages.
-  </Card>
-  <Card
-    title="Code samples"
-    icon="code"
-    href="/essentials/code"
-  >
-    Add sample code to demonstrate how to use your product.
-  </Card>
-  <Card
-    title="Images"
-    icon="image"
-    href="/essentials/images"
-  >
-    Display images and other media.
-  </Card>
-  <Card
-    title="Reusable snippets"
-    icon="recycle"
-    href="/essentials/reusable-snippets"
-  >
-    Write once and reuse across your docs.
-  </Card>
-</Columns>
+```python
+import openduck
 
-## Need inspiration?
+con = openduck.connect("mydb", token="your-token")
 
-<Card
-  title="See complete examples"
-  icon="stars"
-  href="https://mintlify.com/customers"
->
-  Browse our showcase of exceptional documentation sites.
-</Card>
+# Remote query — transparent catalog resolution
+con.sql("SELECT * FROM cloud.users LIMIT 10").show()
+
+# Hybrid query — local and remote in one SQL statement
+con.sql("""
+  SELECT p.name, SUM(s.amount)
+  FROM local.products p
+  JOIN cloud.sales s ON p.id = s.product_id
+  GROUP BY p.name
+""").show()
+```
+
+## Get started
+
+<Steps>
+  <Step title="Build the backend">
+    Clone the repository and build the Rust gateway and worker:
+    ```bash
+    git clone https://github.com/CITGuru/openduck
+    cd openduck
+    cargo build --workspace
+    ```
+  </Step>
+  <Step title="Build the DuckDB extension">
+    Build the C++ extension that implements the `openduck:` attach scheme in DuckDB:
+    ```bash
+    cd extensions/openduck && make
+    ```
+  </Step>
+  <Step title="Start the server">
+    Launch the combined gateway + worker process:
+    ```bash
+    export OPENDUCK_TOKEN=your-token
+    cargo run -p openduck -- serve -d mydb --token your-token
+    ```
+  </Step>
+  <Step title="Connect and query">
+    Install the Python client and run your first query:
+    ```bash
+    pip install -e clients/python
+    ```
+    ```python
+    import openduck
+    con = openduck.connect("mydb")
+    con.sql("SELECT 1 AS x").show()
+    ```
+  </Step>
+</Steps>
+
+## Explore by topic
+
+<CardGroup cols={2}>
+  <Card title="Connect with Python" icon="python" href="/connecting/python">
+    Use the openduck Python package to connect with auto-detected extension loading.
+  </Card>
+  <Card title="Connect with the CLI" icon="terminal" href="/connecting/cli">
+    Use the duckdb CLI or openduck CLI to query remote databases directly.
+  </Card>
+  <Card title="Connect with Rust" icon="gear" href="/connecting/rust">
+    Use the duckdb crate to attach and query OpenDuck databases from Rust.
+  </Card>
+  <Card title="Deploy with Docker" icon="docker" href="/deployment/docker">
+    Run OpenDuck with Docker Compose, including Postgres metadata and MinIO object storage.
+  </Card>
+  <Card title="Differential storage" icon="layer-group" href="/concepts/differential-storage">
+    Understand append-only layers, snapshots, and how data is persisted across restarts.
+  </Card>
+  <Card title="Hybrid execution" icon="split" href="/concepts/hybrid-execution">
+    Learn how a single SQL query is split across local and remote execution contexts.
+  </Card>
+</CardGroup>

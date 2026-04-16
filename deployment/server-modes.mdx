@@ -1,0 +1,156 @@
+---
+title: "OpenDuck server deployment modes"
+description: "Run gateway and worker together for simplicity, or split across hosts for scale — all three modes use the same openduck binary with different subcommands."
+---
+
+The `openduck` CLI supports three server configurations: an all-in-one mode that co-locates the gateway and a worker in a single process, a standalone gateway that routes to external workers, and a standalone worker that can self-register with a gateway. All three read from the same binary; the difference is which subcommand you invoke.
+
+## Mode comparison
+
+| | Default serve | Gateway only | Worker only |
+|---|---|---|---|
+| **Command** | `openduck serve` (no subcommand) | `openduck gateway` | `openduck worker` |
+| **Gateway port** | 0.0.0.0:7878 | 0.0.0.0:7878 | — |
+| **Worker port** | 127.0.0.1:9898 (internal) | external | 127.0.0.1:9898 |
+| **Use case** | Local dev, single-host | Multi-worker | Distributed scale-out |
+| **Self-registration** | n/a | accepts `RegisterWorker` RPC | optional `--gateway` flag |
+
+## Default serve mode
+
+When you run `openduck` without a subcommand, it starts a worker and a gateway in the same process. The worker binds to `--worker-listen` (default `127.0.0.1:9898`) and the gateway binds to `--listen` (default `0.0.0.0:7878`). After a 100 ms startup delay, the gateway registers the in-process worker URL and begins accepting client connections.
+
+```bash
+openduck serve -d mydb --token your-token
+```
+
+<Tabs>
+  <Tab title="Common flags">
+    | Flag | Default | Description |
+    |---|---|---|
+    | `-d`, `--db` | in-memory | Database name or file path |
+    | `-p`, `--token` | — | Access token (also `OPENDUCK_TOKEN`) |
+    | `-l`, `--listen` | `0.0.0.0:7878` | Gateway listen address |
+    | `--worker-listen` | `127.0.0.1:9898` | Internal worker listen address |
+    | `--hybrid` | false | Enable hybrid LOCAL/REMOTE plan splitting |
+    | `--max-in-flight` | `64` | Max concurrent executions (backpressure) |
+    | `--storage` | `direct` | Storage mode: `direct`, `fuse`, or `in-process` |
+    | `--config` | — | Path to a TOML config file |
+  </Tab>
+  <Tab title="Example">
+    ```bash
+    # All-in-one with a named database file and hybrid execution
+    openduck \
+      --db /var/lib/openduck/prod.duckdb \
+      --token "$OPENDUCK_TOKEN" \
+      --listen 0.0.0.0:7878 \
+      --hybrid \
+      --max-in-flight 128
+    ```
+  </Tab>
+</Tabs>
+
+On `Ctrl-C`, the server drains in-flight requests for up to 5 seconds before shutting down.
+
+## Gateway-only mode
+
+`openduck gateway` runs only the routing and auth layer. It holds no DuckDB state of its own and forwards every query to a pool of registered workers.
+
+```bash
+openduck gateway \
+  --listen 0.0.0.0:7878 \
+  --workers http://worker-1:9898,http://worker-2:9898
+```
+
+| Flag | Default | Description |
+|---|---|---|
+| `-l`, `--listen` | `0.0.0.0:7878` | Gateway listen address |
+| `--workers` | `http://127.0.0.1:9898` | Comma-separated worker addresses (also `OPENDUCK_WORKER_ADDRS`) |
+
+### Dynamic worker registration
+
+Workers can self-register at runtime using the `RegisterWorker` RPC instead of being listed at startup. The gateway assigns each worker a heartbeat TTL of 90 seconds and runs a reaper every 30 seconds to evict workers that stop sending heartbeats.
+
+When a worker sends its registration it includes the list of databases it can serve, which the gateway uses for database-affinity routing — queries for `mydb` are sent only to workers that advertised `mydb` in their registration.
+
+<Tip>
+  Set `OPENDUCK_WORKER_ADDRS` as a comma-separated list in your environment to avoid repeating the `--workers` flag across deployments.
+</Tip>
+
+## Worker-only mode
+
+`openduck worker` runs a bare DuckDB execution service. It does not handle auth or routing on its own — those are the gateway's responsibility.
+
+```bash
+openduck worker \
+  --listen 0.0.0.0:9898 \
+  --db /var/lib/openduck/mydb.duckdb
+```
+
+| Flag | Default | Description |
+|---|---|---|
+| `-l`, `--listen` | `127.0.0.1:9898` | Worker gRPC listen address |
+| `-d`, `--db` | in-memory | Database file path |
+| `--storage` | `direct` | Storage mode: `direct`, `fuse`, or `in-process` |
+| `--mountpoint` | — | FUSE mountpoint (required for `--storage fuse`) |
+| `--postgres` | — | Postgres URL for differential storage metadata (also `DATABASE_URL`) |
+| `--data-dir` | — | Data directory for differential storage layers |
+| `--gateway` | — | Gateway URL to self-register with on startup |
+| `--ducklake-metadata` | — | DuckLake metadata connection string |
+| `--ducklake-data` | — | DuckLake data path (e.g. `s3://bucket/prefix/`) |
+
+### Self-registration with a gateway
+
+Pass `--gateway` to have the worker connect to the gateway at startup and keep the registration alive with periodic heartbeats:
+
+```bash
+openduck worker \
+  --listen 0.0.0.0:9898 \
+  --db mydb \
+  --gateway http://gateway:7878
+```
+
+The worker retries the connection with exponential backoff starting at 500 ms, capping at 30 seconds. Once registered, it sends a heartbeat every 30 seconds. If the gateway does not acknowledge a heartbeat, the worker re-registers automatically.
+
+## Storage modes
+
+The `--storage` flag controls how the worker connects DuckDB to differential storage.
+
+<Tabs>
+  <Tab title="Direct (default)">
+    No differential storage layer. The worker opens `--db` as a plain DuckDB file or starts in-memory if `--db` is omitted. This is the right choice for local development and single-writer workloads that do not need snapshot isolation.
+
+    ```bash
+    openduck worker --db /data/mydb.duckdb --storage direct
+    ```
+  </Tab>
+  <Tab title="FUSE (Linux only)">
+    The worker opens a DuckDB file at `$mountpoint/database.duckdb`. The FUSE daemon (`openduck-fuse`) must already be running at the given mountpoint. Every DuckDB read and write goes through the FUSE callback, which translates it to append-only storage layers and records extents in Postgres.
+
+    Requires Linux with FUSE3 and the `openduck-fuse` binary.
+
+    ```bash
+    openduck worker \
+      --storage fuse \
+      --mountpoint /var/openduck/mount \
+      --postgres postgres://openduck:openduck@localhost:5433/openduck_meta \
+      --data-dir /var/openduck/data
+    ```
+  </Tab>
+  <Tab title="InProcess (experimental)">
+    Cross-platform alternative to FUSE. The worker manages a real DuckDB file at `$data_dir/$db_name.duckdb` using an in-process `StorageBackend`. No FUSE daemon is required.
+
+    Requires `--db`, `--postgres`, and `--data-dir`.
+
+    ```bash
+    openduck worker \
+      --storage in-process \
+      --db mydb \
+      --postgres postgres://openduck:openduck@localhost:5433/openduck_meta \
+      --data-dir /var/openduck/data
+    ```
+  </Tab>
+</Tabs>
+
+<Warning>
+  The FUSE storage mode is Linux-only. If you need cross-platform differential storage, use `in-process` instead.
+</Warning>

@@ -1,0 +1,244 @@
+---
+title: "openduck snapshot and gc commands"
+description: "Administrative commands for sealing differential storage snapshots, listing snapshot history, and garbage-collecting unreferenced layer files from disk."
+---
+
+OpenDuck's differential storage system accumulates append-only layer files over time. The `snapshot` and `gc` subcommands let you manage that accumulation: `snapshot seal` freezes the current write state into an immutable, addressable snapshot; `snapshot list` shows the snapshot history for a database; and `gc` identifies and deletes layer files that are no longer referenced by any snapshot, reclaiming disk space. These commands operate directly against the PostgreSQL metadata store and the data directory — they do not require a running gateway or worker.
+
+<Warning>
+  These commands modify the PostgreSQL metadata database and, in the case of `gc` without `--dry-run`, delete files from disk. Run `gc --dry-run` first to verify which layers will be removed before committing to deletion.
+</Warning>
+
+## openduck snapshot seal
+
+Seals the current write state of a database into an immutable snapshot. After sealing, new writes start a fresh layer. The sealed snapshot can be referenced by clients using the `?snapshot=<id>` query parameter for consistent, point-in-time reads.
+
+### Usage
+
+```bash
+openduck snapshot seal [FLAGS]
+```
+
+### Flags
+
+<ParamField path="--postgres" type="string" required={true}>
+  PostgreSQL connection URL for the differential storage metadata database.
+
+  Environment variable: `DATABASE_URL`
+</ParamField>
+
+<ParamField path="--db" type="string" required={true}>
+  Name of the database to seal a snapshot for. Must match the name registered in the metadata store.
+</ParamField>
+
+<ParamField path="--data-dir" type="string" required={true}>
+  Path to the directory containing storage layer segment files. The seal operation may write a final layer before closing the snapshot.
+</ParamField>
+
+### Output
+
+Prints the snapshot UUID to stdout on success:
+
+```
+3f8a2c1d-0000-4b2e-a123-abcdef012345
+```
+
+### Examples
+
+```bash
+openduck snapshot seal \
+  --postgres "postgres://user:pass@localhost:5432/openduck" \
+  --db mydb \
+  --data-dir /var/openduck/layers
+```
+
+```bash
+# Capture the snapshot ID for later use
+SNAP_ID=$(openduck snapshot seal \
+  --postgres "$DATABASE_URL" \
+  --db mydb \
+  --data-dir /var/openduck/layers)
+
+echo "Sealed snapshot: $SNAP_ID"
+```
+
+---
+
+## openduck snapshot list
+
+Lists all sealed snapshots for a database in reverse chronological order.
+
+### Usage
+
+```bash
+openduck snapshot list [FLAGS]
+```
+
+### Flags
+
+<ParamField path="--postgres" type="string" required={true}>
+  PostgreSQL connection URL for the differential storage metadata database.
+
+  Environment variable: `DATABASE_URL`
+</ParamField>
+
+<ParamField path="--db" type="string" required={true}>
+  Name of the database whose snapshots you want to list.
+</ParamField>
+
+### Output format
+
+Prints a two-column table with snapshot ID and creation timestamp. If no snapshots exist, prints a message indicating there are none.
+
+```
+SNAPSHOT ID                             CREATED AT
+3f8a2c1d-0000-4b2e-a123-abcdef012345  2024-01-15 12:00:00 UTC
+1a2b3c4d-1111-4e3f-b456-fedcba987654  2024-01-14 09:30:00 UTC
+```
+
+### Examples
+
+```bash
+openduck snapshot list \
+  --postgres "postgres://user:pass@localhost:5432/openduck" \
+  --db mydb
+```
+
+```bash
+# Using the environment variable
+export DATABASE_URL="postgres://user:pass@localhost:5432/openduck"
+openduck snapshot list --db mydb
+```
+
+**No snapshots:**
+
+```
+No snapshots for database 'mydb'
+```
+
+**Database not found:**
+
+```
+Database 'mydb' not found
+```
+
+<Info>
+  Snapshots are listed newest first. The most recent snapshot is the one clients will read when they connect without specifying a snapshot ID.
+</Info>
+
+---
+
+## openduck gc
+
+Identifies unreferenced storage layers and optionally deletes them. Before deleting files, the command first compacts superseded extent records in the metadata database, then collects all layers that are no longer referenced by any live snapshot.
+
+### Usage
+
+```bash
+openduck gc [FLAGS]
+```
+
+### Flags
+
+<ParamField path="--postgres" type="string" required={true}>
+  PostgreSQL connection URL for the differential storage metadata database.
+
+  Environment variable: `DATABASE_URL`
+</ParamField>
+
+<ParamField path="--db" type="string" required={true}>
+  Name of the database to garbage-collect.
+</ParamField>
+
+<ParamField path="--data-dir" type="string" required={true}>
+  Path to the directory containing storage layer segment files. The command resolves segment filenames relative to this path before deleting them.
+</ParamField>
+
+<ParamField path="--dry-run" type="boolean" required={false} default="false">
+  List GC candidate layers and their storage URIs without deleting anything. Use this to preview what would be removed before running a destructive GC.
+</ParamField>
+
+### Output format
+
+The command prints a summary of candidates and, when not in dry-run mode, a final count of deleted layers.
+
+**Dry-run output:**
+
+```
+3 GC candidate layer(s) for database 'mydb':
+  a1b2c3d4-...  layers/seg-001.bin
+  e5f6a7b8-...  layers/seg-002.bin
+  c9d0e1f2-...  layers/seg-003.bin
+(dry-run — no layers deleted)
+```
+
+**Live run output:**
+
+```
+3 GC candidate layer(s) for database 'mydb':
+  a1b2c3d4-...  layers/seg-001.bin
+  e5f6a7b8-...  layers/seg-002.bin
+  c9d0e1f2-...  layers/seg-003.bin
+Deleted 3/3 layer(s)
+```
+
+**Nothing to collect:**
+
+```
+No GC candidates for database 'mydb'
+```
+
+### Examples
+
+```bash
+# Dry run first
+openduck gc \
+  --postgres "postgres://user:pass@localhost:5432/openduck" \
+  --db mydb \
+  --data-dir /var/openduck/layers \
+  --dry-run
+
+# Confirm and run for real
+openduck gc \
+  --postgres "postgres://user:pass@localhost:5432/openduck" \
+  --db mydb \
+  --data-dir /var/openduck/layers
+```
+
+```bash
+# Using the environment variable
+export DATABASE_URL="postgres://user:pass@localhost:5432/openduck"
+
+openduck gc --db mydb --data-dir /var/openduck/layers --dry-run
+openduck gc --db mydb --data-dir /var/openduck/layers
+```
+
+### Recommended workflow
+
+<Steps>
+  <Step title="Seal a snapshot">
+    Before running GC, seal any in-progress writes so they are protected from deletion.
+
+    ```bash
+    openduck snapshot seal --postgres "$DATABASE_URL" --db mydb --data-dir /var/openduck/layers
+    ```
+  </Step>
+  <Step title="Preview candidates">
+    Run GC in dry-run mode to inspect which layers will be removed.
+
+    ```bash
+    openduck gc --postgres "$DATABASE_URL" --db mydb --data-dir /var/openduck/layers --dry-run
+    ```
+  </Step>
+  <Step title="Run GC">
+    If the candidate list looks correct, run GC without `--dry-run` to delete files and update metadata.
+
+    ```bash
+    openduck gc --postgres "$DATABASE_URL" --db mydb --data-dir /var/openduck/layers
+    ```
+  </Step>
+</Steps>
+
+<Tip>
+  Schedule GC as a periodic job (e.g. a cron job or Kubernetes CronJob) after sealing nightly snapshots to keep layer file counts bounded.
+</Tip>

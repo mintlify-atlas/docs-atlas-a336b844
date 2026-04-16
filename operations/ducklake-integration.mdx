@@ -1,0 +1,191 @@
+---
+title: "Use DuckLake with OpenDuck workers"
+description: "Run an OpenDuck worker on a DuckLake catalog so clients attach via the openduck extension without caring if data is in Parquet files or DuckDB-native storage."
+---
+
+OpenDuck and DuckLake solve different problems and are designed to be used together. DuckLake is a **lakehouse catalog** — it organizes tables as Parquet files in object storage and tracks transactional metadata in Postgres, SQLite, or a DuckDB file. OpenDuck is a **storage and execution layer** — it provides differential storage with snapshot isolation, hybrid query execution split across local and remote, and transparent remote attach via `ATTACH 'openduck:mydb'`. When a worker is backed by DuckLake, clients connect through the openduck extension as normal and never need to know what the backend storage is.
+
+## How they complement each other
+
+| | DuckLake | OpenDuck |
+|---|---|---|
+| **Layer** | Catalog (table → Parquet in S3) | Storage + execution (DuckDB file I/O, gRPC) |
+| **What it manages** | Table metadata, Parquet data files | DuckDB pages, layers, snapshots |
+| **Concurrency** | Parquet files are immutable | Snapshot isolation on `.duckdb` files |
+| **Remote access** | Not built-in | `ATTACH 'openduck:...'` + hybrid execution |
+| **Together** | DuckLake catalog on a remote worker → OpenDuck streams results to the client | |
+
+If you use DuckLake but need DuckDB-native workloads such as indexes, full-text search, or `COPY` into a `.duckdb` file, OpenDuck makes that file concurrency-safe. And if you already run a DuckLake catalog on a remote server, OpenDuck provides the transport: clients attach via the extension and receive Arrow IPC results over gRPC without needing a direct Postgres or S3 connection.
+
+## Starting a worker with a DuckLake backend
+
+The `openduck worker` subcommand accepts two flags that configure DuckLake on the worker:
+
+| Flag | Env var | Description |
+|------|---------|-------------|
+| `--ducklake-metadata` | — | DuckLake metadata connection string (Postgres, SQLite, or DuckDB file path) |
+| `--ducklake-data` | — | DuckLake data path — where Parquet files are stored (e.g. `s3://bucket/prefix/`) |
+
+<Tabs>
+  <Tab title="Postgres metadata + S3 data">
+    ```bash
+    export OPENDUCK_TOKEN=dev-token
+
+    openduck worker \
+      --ducklake-metadata "postgres://user:pass@localhost:5433/ducklake_meta" \
+      --ducklake-data "s3://my-bucket/ducklake/"
+    ```
+  </Tab>
+  <Tab title="Local dev (no external services)">
+    ```bash
+    export OPENDUCK_TOKEN=dev-token
+
+    openduck worker \
+      --ducklake-metadata "ducklake_meta.duckdb" \
+      --ducklake-data "./ducklake_data/"
+    ```
+  </Tab>
+  <Tab title="MinIO (local S3)">
+    ```bash
+    export OPENDUCK_TOKEN=dev-token
+    export AWS_ACCESS_KEY_ID=minioadmin
+    export AWS_SECRET_ACCESS_KEY=minioadmin
+    export AWS_ENDPOINT_URL=http://localhost:9000
+
+    openduck worker \
+      --ducklake-metadata "postgres://user:pass@localhost:5433/ducklake_meta" \
+      --ducklake-data "s3://my-bucket/ducklake/"
+    ```
+  </Tab>
+</Tabs>
+
+Start the gateway separately and point it at the worker:
+
+```bash
+openduck gateway --workers http://127.0.0.1:9898
+```
+
+Or use `openduck serve` to run both in a single process:
+
+```bash
+openduck serve \
+  --ducklake-metadata "postgres://user:pass@localhost:5433/ducklake_meta" \
+  --ducklake-data "s3://my-bucket/ducklake/"
+```
+
+<Note>
+Clients connect to the gateway using the `openduck:` attach scheme and never need direct access to Postgres or S3. The DuckLake configuration is entirely server-side.
+</Note>
+
+### What the worker does internally
+
+When `--ducklake-metadata` and `--ducklake-data` are set, the worker runs the following before accepting requests:
+
+```sql
+INSTALL ducklake;
+LOAD ducklake;
+ATTACH 'ducklake:lake' (
+    DATA_PATH    's3://my-bucket/ducklake/',
+    METADATA_PATH 'postgres://user:pass@localhost:5433/ducklake_meta'
+);
+```
+
+All subsequent queries from clients are executed against this attached DuckLake catalog.
+
+## Connecting from a client
+
+Clients use the same `ATTACH` syntax regardless of whether the worker is backed by DuckLake, a plain `.duckdb` file, or in-memory storage:
+
+```python
+import duckdb
+
+con = duckdb.connect(":memory:", config={"allow_unsigned_extensions": "true"})
+con.execute("LOAD 'extensions/openduck/build/release/extension/openduck/openduck.duckdb_extension';")
+
+# Attach the remote database — the gateway routes to the DuckLake-backed worker.
+con.execute("""
+    ATTACH 'openduck:mydb?endpoint=http://127.0.0.1:7878&token=dev-token'
+    AS cloud;
+""")
+
+# These queries hit the DuckLake-backed worker transparently.
+con.sql("SHOW TABLES FROM cloud").show()
+con.sql("SELECT * FROM cloud.lake.customers LIMIT 10").show()
+```
+
+## Hybrid: local DuckLake and remote OpenDuck in one query
+
+Because OpenDuck tables are first-class DuckDB catalog entries, you can attach both a local DuckLake catalog and a remote OpenDuck database in the same connection and JOIN across them:
+
+```python
+import duckdb
+
+con = duckdb.connect(":memory:", config={"allow_unsigned_extensions": "true"})
+
+# Attach local DuckLake catalog
+con.execute("INSTALL ducklake; LOAD ducklake;")
+con.execute("""
+    ATTACH 'ducklake:local_lake' (
+        DATA_PATH    './ducklake_data/',
+        METADATA_PATH 'ducklake_meta.duckdb'
+    );
+""")
+
+# Attach remote OpenDuck database (backed by DuckLake on the worker)
+con.execute("LOAD 'extensions/openduck/build/release/extension/openduck/openduck.duckdb_extension';")
+con.execute("""
+    ATTACH 'openduck:warehouse?endpoint=http://127.0.0.1:7878&token=dev-token'
+    AS remote;
+""")
+
+# Create a local reference table
+con.execute("""
+    CREATE TABLE IF NOT EXISTS local_lake.region_labels (
+        region VARCHAR,
+        label  VARCHAR
+    );
+""")
+con.execute("""
+    INSERT INTO local_lake.region_labels VALUES
+        ('us-east', 'US East Coast'),
+        ('us-west', 'US West Coast'),
+        ('eu-west', 'Europe West');
+""")
+
+# Cross-catalog JOIN: local DuckLake × remote OpenDuck
+con.sql("""
+    SELECT
+        r.name,
+        r.email,
+        l.label AS region_label,
+        r.joined_at
+    FROM remote.users     r
+    JOIN local_lake.region_labels l ON r.region = l.region
+    ORDER BY r.joined_at DESC
+    LIMIT 20
+""").show()
+
+# Materialize remote data into local DuckLake for offline analysis
+con.execute("""
+    CREATE TABLE local_lake.events_snapshot AS
+    SELECT * FROM remote.events
+    WHERE event_date >= '2025-06-01'
+""")
+```
+
+## When to use DuckLake + OpenDuck together vs just OpenDuck
+
+<CardGroup cols={2}>
+  <Card title="DuckLake + OpenDuck" icon="table">
+    You already have a DuckLake catalog and want clients to query it remotely without exposing Postgres or S3 credentials. OpenDuck acts as the transport layer — clients attach via `openduck:` and receive results over gRPC.
+  </Card>
+  <Card title="Just OpenDuck" icon="database">
+    Your workload requires DuckDB-native storage features (indexes, full-text search, `COPY` semantics) or you need snapshot isolation on a `.duckdb` file shared by concurrent writers. DuckLake is not involved.
+  </Card>
+  <Card title="DuckLake only" icon="cloud">
+    All tables are Parquet on object storage and you access them locally (in-process), without needing remote attach or hybrid execution. No OpenDuck server is required.
+  </Card>
+  <Card title="Hybrid: both catalogs in one query" icon="code-merge">
+    You have reference data in a local DuckLake catalog and production data behind an OpenDuck gateway. JOIN them in a single query without moving data.
+  </Card>
+</CardGroup>

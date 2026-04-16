@@ -1,0 +1,182 @@
+---
+title: "Monitor OpenDuck with metrics and health checks"
+description: "Use the status command for gateway health checks, configure OpenTelemetry OTLP export, and tune log verbosity with RUST_LOG and the verbose flag."
+---
+
+OpenDuck exposes two complementary observability surfaces: a lightweight health check via `openduck status` that measures end-to-end gateway latency, and a metrics pipeline built on OpenTelemetry that can push to any OTLP-compatible backend. Structured tracing is controlled through `RUST_LOG` and the `--verbose` flag, giving you graduated visibility from info-level startup messages all the way down to per-byte storage traces.
+
+## Health check: `openduck status`
+
+The `status` subcommand connects to a running gateway, runs `SELECT 1 AS health_check`, and prints the round-trip latencies:
+
+```bash
+openduck status \
+  --endpoint http://127.0.0.1:7878 \
+  --token your-token
+```
+
+### Output
+
+**Healthy gateway:**
+
+```
+OK  http://127.0.0.1:7878  connect=4ms  query=11ms
+```
+
+**Unreachable gateway:**
+
+```
+UNREACHABLE  http://127.0.0.1:7878  (connection refused)
+```
+
+**Gateway reachable but query failed:**
+
+```
+UNHEALTHY  http://127.0.0.1:7878  error=<error message>
+```
+
+The command exits with a non-zero status code on any unhealthy result, making it suitable for use in shell scripts and container liveness probes.
+
+### Flags
+
+| Flag | Env var | Default | Description |
+|------|---------|---------|-------------|
+| `--endpoint` | — | `http://127.0.0.1:7878` | Gateway gRPC address |
+| `--token` | `OPENDUCK_TOKEN` | — | Access token sent in `ExecuteFragmentRequest.access_token` |
+
+### What it measures
+
+The status command times two independent phases:
+
+1. **Connect latency (`connect=Xms`)**: the time to establish the gRPC transport connection to the gateway, measured from just before `ExecutionServiceClient::connect` is called.
+2. **Query latency (`query=Yms`)**: the time from sending `ExecuteFragmentRequest { plan: b"SELECT 1 AS health_check" }` to receiving the `Finished(true)` chunk in the response stream.
+
+## Log verbosity
+
+OpenDuck uses the [`tracing`](https://docs.rs/tracing) crate for structured, leveled logging. The default level is `info`.
+
+### Verbosity flags
+
+Pass `-v` or `-vv` to the top-level `openduck` command:
+
+```bash
+# Default: info level
+openduck serve -d mydb --token your-token
+
+# Debug level (-v)
+openduck -v serve -d mydb --token your-token
+
+# Trace level (-vv)
+openduck -vv serve -d mydb --token your-token
+```
+
+| Flag | Log level | What you see |
+|------|-----------|--------------|
+| _(none)_ | `info` | Startup messages, worker registration, stale worker eviction, graceful shutdown |
+| `-v` | `debug` | Hybrid plan annotations, heartbeat acknowledgements from unknown workers, per-request worker selection |
+| `-vv` | `trace` | Per-heartbeat acknowledgements, low-level storage reads |
+
+### `RUST_LOG` environment variable
+
+Fine-grained per-module filtering is available via `RUST_LOG`. The verbosity flag and `RUST_LOG` are combined: `RUST_LOG` directives are applied first, then the flag's level is added as a fallback:
+
+```bash
+# Show trace-level output from the gateway only, info everywhere else
+RUST_LOG=exec_gateway=trace openduck serve -d mydb --token your-token
+```
+
+## OpenTelemetry metrics
+
+OpenDuck ships the `openduck-metrics` crate, which wraps both in-process atomic counters and an optional OpenTelemetry OTLP export pipeline.
+
+### Enabling OTLP export
+
+Set `OTEL_EXPORTER_OTLP_ENDPOINT` before starting the process. OpenDuck uses the `opentelemetry-otlp` crate with the `grpc-tonic` transport:
+
+```bash
+export OTEL_EXPORTER_OTLP_ENDPOINT=http://otel-collector:4317
+openduck serve -d mydb --token your-token
+```
+
+When the variable is set, `init_metrics()` installs a `SdkMeterProvider` with a `PeriodicReader` backed by the OTLP/gRPC exporter and logs:
+
+```
+openduck-metrics: OTLP meter provider installed
+```
+
+When the variable is absent, a no-op provider is installed and the atomic counters still work for in-process inspection:
+
+```
+openduck-metrics: no OTEL_EXPORTER_OTLP_ENDPOINT, using no-op
+```
+
+### Available metrics
+
+| Metric name | Type | Unit | Description |
+|-------------|------|------|-------------|
+| `openduck.layer.seal_ms` | Histogram | ms | Time to seal a storage layer, recorded after each successful `seal()` call |
+
+Attributes on `openduck.layer.seal_ms`:
+
+| Key | Value |
+|-----|-------|
+| `component` | `diff-metadata` |
+
+### In-process counters
+
+The following functions expose the raw atomic counters without OTLP, useful for tests or custom exporters:
+
+```rust
+// Total cumulative seal time in milliseconds
+openduck_metrics::layer_seal_ms_total();
+
+// Number of seal events recorded
+openduck_metrics::layer_seal_count();
+```
+
+## In-flight execution limiting
+
+The gateway enforces a maximum number of concurrent fragment executions using a Tokio `Semaphore`. The limit defaults to `64` and is controlled by the `--max-in-flight` flag or the `OPENDUCK_MAX_IN_FLIGHT` environment variable:
+
+```bash
+# Via flag
+openduck serve -d mydb --token your-token --max-in-flight 128
+
+# Via environment variable
+export OPENDUCK_MAX_IN_FLIGHT=128
+openduck serve -d mydb --token your-token
+```
+
+When the semaphore is exhausted, new `ExecuteFragment` requests queue until a permit becomes available. If the gateway is shutting down, the semaphore is closed and queued requests receive an `Internal` gRPC status with the message `"gateway shutting down"`.
+
+```rust
+// Resolution order in openduck-metrics (also used by exec-gateway)
+pub fn suggested_max_inflight_fragments() -> usize {
+    std::env::var("OPENDUCK_MAX_IN_FLIGHT")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(64)
+}
+```
+
+## Worker heartbeat monitoring
+
+The gateway tracks worker liveness through a heartbeat mechanism. Workers send a `Heartbeat` RPC every **30 seconds**. The gateway's reaper task runs every **30 seconds** and evicts any worker whose last heartbeat is older than **90 seconds**.
+
+| Parameter | Value |
+|-----------|-------|
+| Heartbeat interval (worker-side) | 30 s |
+| Reaper check interval | 30 s |
+| Heartbeat TTL (before eviction) | 90 s |
+
+When the reaper evicts stale workers it logs at `info` level:
+
+```
+evicted=2 remaining=5 "evicted stale workers"
+```
+
+If a heartbeat arrives from an unrecognized worker ID (e.g., after the gateway restarted), the gateway logs at `debug` level and returns `acknowledged: false`. The worker then re-registers automatically with exponential backoff starting at 500 ms and capping at 30 s.
+
+<Tip>
+If you see frequent `"heartbeat not acknowledged — re-registering"` messages in worker logs, the gateway's TTL has expired for that worker. Check for network partitions or gateway restarts.
+</Tip>

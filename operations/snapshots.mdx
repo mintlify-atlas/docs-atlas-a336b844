@@ -1,0 +1,130 @@
+---
+title: "Manage snapshots in OpenDuck"
+description: "Seal immutable point-in-time snapshots of an OpenDuck database and use snapshot IDs in queries to guarantee consistent reads alongside concurrent writes."
+---
+
+Snapshots are OpenDuck's mechanism for consistent, isolated reads. Every time you seal a snapshot, OpenDuck freezes the current state of the database into an immutable record identified by a UUID. Subsequent reads that reference that UUID always see the same data, regardless of how many writes have occurred since — giving you snapshot isolation without locking writers out.
+
+## What a snapshot is
+
+A snapshot is a sealed, immutable view of a database at a specific point in time. Internally it is a row in the `openduck_snapshot` table that records:
+
+- A unique UUID (`id`)
+- The parent snapshot it was derived from (`parent_snapshot_id`)
+- The set of sealed storage layers whose extents make up the database state at that moment (`openduck_snapshot_layer`)
+- The `created_at` timestamp
+
+Once sealed, a snapshot's layer set never changes. Any subsequent write goes to a freshly created active layer, so the sealed snapshot remains intact even as the database continues to evolve.
+
+```sql
+-- Postgres schema (created by the diff-metadata migration)
+CREATE TABLE openduck_snapshot (
+    id                 UUID PRIMARY KEY,
+    db_id              UUID NOT NULL REFERENCES openduck_db(id) ON DELETE CASCADE,
+    parent_snapshot_id UUID REFERENCES openduck_snapshot(id),
+    created_at         TIMESTAMPTZ NOT NULL DEFAULT now(),
+    sealed             BOOLEAN NOT NULL DEFAULT FALSE
+);
+```
+
+## Sealing a snapshot
+
+Use `openduck snapshot seal` to freeze the current active layer and register it as an immutable snapshot.
+
+```bash
+openduck snapshot seal \
+  --postgres "postgres://user:pass@localhost:5432/openduck" \
+  --db mydb \
+  --data-dir /var/lib/openduck/data
+```
+
+The command prints the new snapshot UUID on stdout:
+
+```
+3f2a1b4c-8e9d-4f7a-b2c1-0d5e6f7a8b9c
+```
+
+<Info>
+The `--postgres` flag can be replaced by the `DATABASE_URL` environment variable. CLI flags always take precedence over the environment.
+</Info>
+
+### Flags
+
+| Flag | Env var | Description |
+|------|---------|-------------|
+| `--postgres` | `DATABASE_URL` | Postgres connection string for the differential storage metadata |
+| `--db` | — | Database name (must already exist in `openduck_db`) |
+| `--data-dir` | — | Directory that contains the layer segment files |
+
+### What happens internally
+
+<Steps>
+  <Step title="Lock the active writer">
+    The `seal()` method on `PgStorageBackend` takes the active writer mutex and closes the current append segment, recording its final byte length.
+  </Step>
+  <Step title="Promote the layer to 'sealed'">
+    The active layer's `status` column is updated from `'active'` to `'sealed'` and `sealed_at` is set to the current timestamp.
+  </Step>
+  <Step title="Create the snapshot record">
+    A new row is inserted into `openduck_snapshot` with a freshly generated UUID. If a previous tip snapshot exists, all of its layers are copied into the new snapshot's `openduck_snapshot_layer` entries and their `ref_count` values are incremented.
+  </Step>
+  <Step title="Add the sealed layer to the snapshot">
+    The layer that was just sealed is appended to `openduck_snapshot_layer` at the next available ordinal, and its `ref_count` is incremented.
+  </Step>
+  <Step title="Advance the tip pointer">
+    `openduck_db.current_tip_snapshot_id` is updated to the new snapshot UUID.
+  </Step>
+  <Step title="Open a fresh active layer">
+    A new segment file is created under `data-dir` and registered in `openduck_layer` with `status = 'active'`. Writes resume immediately.
+  </Step>
+</Steps>
+
+After sealing, the `openduck-metrics` crate records the duration of the seal operation to the `openduck.layer.seal_ms` histogram.
+
+## Listing snapshots
+
+```bash
+openduck snapshot list \
+  --postgres "postgres://user:pass@localhost:5432/openduck" \
+  --db mydb
+```
+
+Output:
+
+```
+SNAPSHOT ID                             CREATED AT
+3f2a1b4c-8e9d-4f7a-b2c1-0d5e6f7a8b9c  2025-06-15 10:32:44.123456 UTC
+a1b2c3d4-5e6f-7a8b-9c0d-1e2f3a4b5c6d  2025-06-14 08:21:10.987654 UTC
+```
+
+Snapshots are listed newest-first ordered by `created_at`.
+
+## Using a snapshot ID in queries
+
+Pass `snapshot_id` in the `ExecuteFragmentRequest` gRPC message to read against a specific sealed state:
+
+```rust
+use exec_proto::openduck::v1::ExecuteFragmentRequest;
+
+let request = ExecuteFragmentRequest {
+    plan: b"SELECT * FROM users".to_vec(),
+    database: "mydb".into(),
+    snapshot_id: Some("3f2a1b4c-8e9d-4f7a-b2c1-0d5e6f7a8b9c".into()),
+    access_token: token.into(),
+    execution_id: String::new(),
+};
+```
+
+When a `snapshot_id` is present, `PgStorageBackend` resolves only the layers that belong to that snapshot (via `openduck_snapshot_layer`), ignoring any layers written after the seal. Reads from any number of concurrent clients against the same snapshot ID are always consistent with each other.
+
+<Note>
+A read-only backend opened with `connect_ro` requires a `snapshot_id` in every `ReadContext`. Attempting to read without one returns an `InvalidState` error.
+</Note>
+
+## Concurrent writes and consistent reads
+
+OpenDuck enforces a single serialized write path via the active layer and write lease (`openduck_write_lease`). Readers are never blocked: they consult the layer stack for their target snapshot, which is immutable. This means you can seal snapshots at any frequency — every commit, hourly, or on demand — and readers referencing an older snapshot continue to work without coordination.
+
+<Tip>
+Seal a snapshot before any long-running analytics query to ensure the result is stable even if the application continues writing during execution.
+</Tip>

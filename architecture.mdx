@@ -1,0 +1,196 @@
+---
+title: "OpenDuck architecture and components"
+description: "How the DuckDB extension, gRPC gateway, exec workers, and differential storage pipeline fit together as a distributed DuckDB system."
+---
+
+OpenDuck is composed of two independently deployable halves: a **DuckDB C++ extension** that runs inside the client's DuckDB process and acts as a transparent catalog and scan provider, and a **Rust server** that implements authentication, query routing, hybrid plan splitting, and the Arrow IPC result stream. Between them sits an intentionally minimal open protocol — two gRPC RPCs in a single `.proto` file. Storage is a separate pipeline entirely, implemented as append-only immutable layers with metadata in PostgreSQL and data in S3-compatible object storage.
+
+## System diagram
+
+```
+┌─────────────────────────────────────────────┐
+│  DuckDB process (client)                    │
+│                                             │
+│  LOAD openduck                              │
+│  ATTACH 'openduck:mydb' AS cloud            │
+│                                             │
+│  ┌─────────────────────────────────────┐    │
+│  │ OpenDuckCatalog                     │    │
+│  │  └─ OpenDuckSchemaEntry             │    │
+│  │      └─ OpenDuckTableEntry (users)  │    │
+│  │      └─ OpenDuckTableEntry (events) │    │
+│  └──────────────┬──────────────────────┘    │
+│                 │ gRPC + Arrow IPC          │
+└─────────────────┼───────────────────────────┘
+                  │
+      ┌───────────▼───────────┐
+      │  Gateway (Rust)       │
+      │  - auth, routing      │
+      │  - plan splitting     │     ┌──────────────┐
+      │  - backpressure       │────▶│  Worker 1    │
+      │                       │     │  (DuckDB)    │
+      │                       │     └──────────────┘
+      │                       │     ┌──────────────┐
+      │                       │────▶│  Worker N    │
+      │                       │     │  (DuckDB)    │
+      └───────────────────────┘     └──────────────┘
+              │
+    ┌─────────┴─────────┐
+    ▼                   ▼
+┌──────────┐    ┌──────────────┐
+│ Postgres │    │ Object store │
+│ metadata │    │ sealed layers│
+└──────────┘    └──────────────┘
+```
+
+## Components
+
+### DuckDB extension: `extensions/openduck`
+
+The C++ extension is the client-side half of OpenDuck. It registers the `openduck:` and `od:` schemes as DuckDB storage extensions (the same pattern MotherDuck uses for `md:`). When you run `ATTACH 'openduck:mydb?...' AS cloud`, the extension creates a full catalog chain:
+
+**`OpenDuckCatalog`** — the top-level catalog for the attached remote database. Stores the endpoint URL, access token, and database name. DuckDB calls into this catalog whenever it needs to resolve a table or schema that belongs to the `cloud` alias.
+
+**`OpenDuckSchemaEntry`** — implements `SchemaCatalogEntry`. Discovers tables on demand by sending a zero-row probe query (`SELECT * FROM <table> LIMIT 0`) over gRPC and extracting column names and types from the returned Arrow schema. Caches the result as an `OpenDuckTableEntry`.
+
+**`OpenDuckTableEntry`** — implements `TableCatalogEntry`. Provides a scan function that, when called by DuckDB's execution engine, streams the full result from the remote via `ExecuteFragment` RPC, deserializes the Arrow IPC batches into DuckDB `DataChunk` objects, and feeds them back into the local execution pipeline.
+
+The extension also implements a minimal `TransactionManager` (transactions are handled on the remote side) and registers two SQL functions:
+
+| Function | Arguments | Description |
+|---|---|---|
+| `openduck_remote` | `(endpoint, token, sql)` | Direct remote execution without `ATTACH` |
+| `openduck_query` | `(alias, sql)` | Execute using a stored `ATTACH` config |
+
+### Gateway: `crates/exec-gateway`
+
+The gateway is the public entry point for all client connections. It is a Tokio-based gRPC server (built on [tonic](https://github.com/hyperium/tonic)) that handles:
+
+- **Authentication** — validates the `access_token` field in each `ExecuteFragmentRequest` against the configured `OPENDUCK_TOKEN`
+- **Routing** — selects a healthy worker using round-robin and forwards the execution request
+- **Hybrid plan splitting** — when `--hybrid` is enabled, the gateway splits the logical query plan into `LOCAL` and `REMOTE` fragments, inserts `Bridge(R→L)` operators at the boundaries, and coordinates the multi-step execution
+- **Backpressure** — enforces `max_in_flight` concurrency limit (default 64) to prevent overload
+- **Cancellation** — propagates `CancelExecution` RPCs to the appropriate worker
+
+The gateway exposes the same two RPCs as the workers, so any client can connect to it as if it were a single execution engine.
+
+### Worker: `crates/exec-worker`
+
+Each worker embeds a DuckDB instance and implements the `ExecutionService` gRPC interface. When it receives an `ExecuteFragmentRequest`, it:
+
+1. Opens (or reuses) the target database
+2. Executes the SQL fragment
+3. Serializes each result batch as Arrow IPC
+4. Streams the batches back to the caller as `ExecuteFragmentChunk` messages
+5. Sends a `Finished` payload at the end of the stream
+
+Workers support three storage modes, controlled by `--storage`:
+
+| Mode | Description |
+|---|---|
+| `direct` | Local file or in-memory — no differential storage |
+| `fuse` | FUSE mount (Linux only) — requires `openduck-fuse` and Postgres |
+| `in-process` | Rust `StorageBackend` via DuckDB's `FileSystem` API — cross-platform, experimental |
+
+Workers can self-register with a gateway on startup using `--gateway <url>` and send periodic heartbeats every 30 seconds to keep the registration alive with exponential-backoff reconnection.
+
+### Protocol: `crates/exec-proto`
+
+Contains the protobuf definitions and auto-generated Rust bindings (via [tonic](https://github.com/hyperium/tonic) + [prost](https://github.com/tokio-rs/prost)) for the OpenDuck wire protocol. The entire protocol surface is two RPCs:
+
+| RPC | Direction | Purpose |
+|---|---|---|
+| `ExecuteFragment` | client → server, server → client (stream) | Send SQL or plan IR; receive Arrow IPC batches |
+| `CancelExecution` | client → server | Cancel a running execution by ID |
+
+The protocol is intentionally minimal. Any service implementing `ExecutionService` is a compatible backend — the extension and the CLI do not care what language or execution engine is on the other side.
+
+### CLI: `crates/openduck-cli`
+
+The `openduck` binary is the unified operational interface. It exposes the following subcommands:
+
+| Subcommand | Description |
+|---|---|
+| `serve` (default) | Start gateway + worker in a single process |
+| `gateway` | Start only the gateway, connecting to external workers |
+| `worker` | Start only a worker, optionally self-registering with a gateway |
+| `query` | Send SQL to a running gateway, print results (table/json/csv) |
+| `cancel` | Cancel a running execution by ID |
+| `status` | Check if a gateway is reachable and measure latency |
+| `snapshot seal` | Seal the current active layer into an immutable snapshot |
+| `snapshot list` | List snapshots for a database |
+| `gc` | Garbage-collect unreferenced layers and compact extents |
+
+Configuration can come from CLI flags, environment variables, or a TOML config file (`--config`). CLI flags always take precedence over the config file.
+
+### Python client: `clients/python`
+
+The `openduck` Python package is a thin wrapper around `duckdb.connect()`. Its `connect()` function:
+
+1. Resolves the database name, token, and endpoint from arguments, URI parameters, or environment variables (`OPENDUCK_TOKEN`, `OPENDUCK_ENDPOINT`)
+2. Calls `duckdb.connect(":memory:", config={"allow_unsigned_extensions": "true"})`
+3. Loads the extension from `OPENDUCK_EXTENSION_PATH`, the build tree, or falls back to `INSTALL openduck; LOAD openduck;`
+4. Executes `ATTACH 'openduck:<db>?endpoint=...&token=...' AS <alias>;`
+5. Returns an `OpenDuckConnection` wrapping the DuckDB connection
+
+`OpenDuckConnection` exposes `sql()`, `execute()`, `fetchall()`, `fetchone()`, `fetchdf()`, and `raw` (the underlying `duckdb.DuckDBPyConnection`) as a context manager.
+
+### Differential storage pipeline: `crates/diff-*`
+
+The storage pipeline is a set of independent crates that together implement snapshot-isolated, append-only storage for DuckDB files:
+
+**`diff-core`** — the `StorageBackend` trait and in-memory reference implementation. Defines the read/write/fsync/seal interface that all storage backends implement.
+
+**`diff-metadata`** — PostgreSQL-backed metadata store. Tracks databases, layers, extents (byte ranges), and snapshots in `openduck_db`, `openduck_layer`, `openduck_extent`, and `openduck_snapshot` tables. Implements garbage collection (`gc_candidates`, `compact_extents`, `delete_layer`).
+
+**`diff-blob`** — binary data storage for sealed layer segments. Reads and writes raw extent data to the local data directory, addressable by storage URI.
+
+**`diff-layer-fs`** — composes `diff-metadata` and `diff-blob` into a `StorageBackend` that resolves reads across the active tip and any sealed layers using the extent map (newest write wins).
+
+**`diff-fuse`** — a FUSE filesystem (Linux only) that presents the differential storage backend as a regular file. DuckDB writes pages to the FUSE mount at `<mountpoint>/database.duckdb`; the FUSE driver intercepts every `write`, `read`, and `fsync`, routing them through the `StorageBackend`. A `CHECKPOINT` (fsync) seals the active layer.
+
+**`diff-bridge`** — a C ABI (`openduck_bridge_open`, `openduck_bridge_write`, `openduck_bridge_read`, `openduck_bridge_fsync`) that the C++ DuckDB extension uses to call into Rust storage without linking the full runtime.
+
+## Data flow for a query
+
+The following trace shows what happens when a client executes `SELECT * FROM cloud.users LIMIT 10`:
+
+1. **Catalog resolution** — DuckDB looks up `cloud.users` in `OpenDuckCatalog`. `OpenDuckSchemaEntry` has not seen `users` before, so it sends `ExecuteFragment(SELECT * FROM users LIMIT 0)` to the gateway and parses the Arrow schema from the response. It caches an `OpenDuckTableEntry` with the column definitions.
+
+2. **Scan function** — DuckDB calls `GetScanFunction()` on the `OpenDuckTableEntry`. The returned `TableFunction` is bound with the endpoint, token, and SQL text.
+
+3. **Execution** — DuckDB's executor calls the scan function. The function opens a gRPC stream to the gateway with `ExecuteFragment(SELECT * FROM users LIMIT 10)`.
+
+4. **Gateway routing** — the gateway authenticates the token, selects a worker via round-robin, and forwards the request.
+
+5. **Worker execution** — the worker executes the SQL against its embedded DuckDB instance, serializes each result batch as Arrow IPC, and streams `ExecuteFragmentChunk` messages back to the gateway, which proxies them to the client.
+
+6. **Deserialization** — the scan function receives Arrow IPC batches, deserializes them into DuckDB `DataChunk` objects, and returns them to DuckDB's executor. The query result appears locally.
+
+For a **hybrid query** (`SELECT * FROM local.products JOIN cloud.sales ON ...`), steps 3–5 are different: the gateway's plan splitter assigns `REMOTE` placement to the `Scan(sales)` operator, inserts a `Bridge(R→L)` above it, and assigns `LOCAL` to the `HashJoin`. The gateway executes the remote fragment on a worker, materializes the result into a local temp table, and completes the join locally.
+
+## Crate layout
+
+```
+crates/
+  exec-gateway/     Gateway — auth, routing, hybrid plan splitting
+  exec-worker/      Worker — embedded DuckDB, Arrow IPC streaming
+  exec-proto/       Protobuf/tonic codegen
+  openduck-cli/     Unified CLI (openduck serve|gateway|worker)
+  diff-core/        StorageBackend trait and in-memory implementation
+  diff-metadata/    PostgreSQL metadata store (layers, extents, snapshots)
+  diff-blob/        Binary segment storage
+  diff-layer-fs/    Composed read/write backend with extent resolution
+  diff-fuse/        FUSE filesystem driver (Linux only)
+  diff-bridge/      C ABI bridge for the C++ extension
+  openduck-metrics/ OpenTelemetry metrics integration
+
+extensions/
+  openduck/         DuckDB C++ extension (StorageExtension + Catalog)
+
+clients/
+  python/           openduck Python package (pip install -e clients/python)
+
+proto/
+  openduck/v1/      Protocol definition (execution.proto)
+```

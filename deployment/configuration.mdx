@@ -1,0 +1,130 @@
+---
+title: "Configure OpenDuck with TOML and flags"
+description: "OpenDuck reads config in priority order: CLI flags, then a TOML file, then environment variables — covering tokens, listen addresses, and storage settings."
+---
+
+OpenDuck reads configuration from CLI flags, an optional TOML file, and environment variables. CLI flags always take precedence over a config file; the config file fills in any fields left unset by flags. Environment variables serve as defaults when neither a flag nor a file entry is provided.
+
+## TOML config file
+
+Pass a TOML file at startup with `--config`:
+
+```bash
+openduck --config /etc/openduck/config.toml
+```
+
+The file maps directly to the `FileConfig` struct. All fields are optional; any field you omit falls back to its CLI default or environment variable.
+
+```toml
+# /etc/openduck/config.toml
+
+# Authentication
+token = "my-secret-token"
+
+# Gateway listen address
+listen = "0.0.0.0:7878"
+
+# Internal worker address (serve mode only)
+worker_listen = "127.0.0.1:9898"
+
+# Enable hybrid LOCAL/REMOTE plan splitting
+hybrid = false
+
+# Max concurrent executions per gateway (backpressure)
+max_in_flight = 64
+
+# Postgres URL for differential storage metadata
+postgres = "postgres://openduck:openduck@localhost:5433/openduck_meta"
+
+# Data directory for differential storage layers
+data_dir = "/var/lib/openduck/data"
+
+# DuckLake integration (optional)
+ducklake_metadata = "postgres://user:pass@localhost:5433/ducklake_meta"
+ducklake_data     = "s3://openduck-data/lake/"
+```
+
+### Config file fields
+
+| Field | Type | Default | Description |
+|---|---|---|---|
+| `token` | string | — | Access token. Overridden by `--token` or `OPENDUCK_TOKEN`. |
+| `listen` | string | `0.0.0.0:7878` | Gateway listen address. |
+| `worker_listen` | string | `127.0.0.1:9898` | Internal worker address (serve mode). |
+| `hybrid` | bool | `false` | Enable hybrid execution plan splitting. |
+| `max_in_flight` | integer | `64` | Max concurrent in-flight executions. |
+| `postgres` | string | — | Postgres URL for differential storage metadata. |
+| `data_dir` | string | — | Directory for differential storage layer files. |
+| `ducklake_metadata` | string | — | DuckLake metadata connection string. |
+| `ducklake_data` | string | — | DuckLake data path (e.g. `s3://bucket/prefix/`). |
+
+## Environment variables
+
+| Variable | Description |
+|---|---|
+| `OPENDUCK_TOKEN` | Access token checked on every RPC. If unset or empty, all tokens are accepted (dev mode). |
+| `OPENDUCK_WORKER_ADDRS` | Comma-separated worker addresses used by `openduck gateway` when `--workers` is not set. Default: `http://127.0.0.1:9898`. |
+| `OPENDUCK_HYBRID` | Set to `1` to enable hybrid LOCAL/REMOTE execution. Equivalent to `--hybrid`. |
+| `OPENDUCK_MAX_IN_FLIGHT` | Max concurrent executions per gateway. Equivalent to `--max-in-flight`. |
+| `DATABASE_URL` | Postgres connection URL for differential storage metadata. Used by the worker, FUSE daemon, and management subcommands. |
+| `OPENDUCK_EXTENSION_PATH` | Path to the built `openduck.duckdb_extension` binary. The Python client wrapper reads this to locate the extension automatically. |
+| `OPENDUCK_ENDPOINT` | Gateway endpoint used by the Python client when no `endpoint=` parameter is given in the `ATTACH` URI. Default: `http://127.0.0.1:7878`. |
+
+<Tip>
+  Copy `examples/.env.example` to `.env` and fill in your values. Most shells and Docker Compose files load it automatically.
+</Tip>
+
+## Precedence order
+
+When the same setting appears in multiple places, OpenDuck resolves it in this order:
+
+1. **CLI flag** — highest priority, always wins
+2. **TOML config file** — fills in fields not set by a CLI flag
+3. **Environment variable** — used if neither a flag nor a config file entry is present
+4. **Built-in default** — used if nothing else is set
+
+For example, if `OPENDUCK_TOKEN=env-token` is in the environment but `--token cli-token` is on the command line, the server uses `cli-token`.
+
+<Note>
+  `--hybrid` and `--max-in-flight` are propagated to the worker by setting `OPENDUCK_HYBRID` and `OPENDUCK_MAX_IN_FLIGHT` in the process environment after parsing. This ensures the in-process worker in serve mode picks up the same values.
+</Note>
+
+## Complete example
+
+A production-style configuration with the gateway and worker running in separate processes, differential storage enabled, and hybrid execution turned on:
+
+```toml
+# /etc/openduck/config.toml
+token         = "prod-secret-token"
+listen        = "0.0.0.0:7878"
+worker_listen = "0.0.0.0:9898"
+hybrid        = true
+max_in_flight = 128
+postgres      = "postgres://openduck:openduck@db.internal:5432/openduck_meta"
+data_dir      = "/mnt/openduck/layers"
+```
+
+Start the gateway and worker using the same config file:
+
+```bash
+# Gateway
+openduck gateway --config /etc/openduck/config.toml \
+  --workers http://worker-1:9898,http://worker-2:9898
+
+# Worker (on each worker host)
+openduck worker --config /etc/openduck/config.toml \
+  --storage in-process \
+  --db mydb \
+  --gateway http://gateway:7878
+```
+
+And a minimal `.env` for local development:
+
+```bash
+# examples/.env.example
+OPENDUCK_TOKEN=my-secret-token
+DATABASE_URL=postgres://openduck:openduck@localhost:5433/openduck_meta
+OPENDUCK_WORKER_ADDRS=http://127.0.0.1:9898
+OPENDUCK_MAX_IN_FLIGHT=64
+OPENDUCK_ENDPOINT=http://127.0.0.1:7878
+```
